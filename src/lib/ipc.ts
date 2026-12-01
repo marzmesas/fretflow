@@ -35,6 +35,7 @@ export type SubscriptionState = {
   subscriptionStatus: string;
   tier: string | null;
   validUntilUnixMs: number | null;
+  ownedOfferIds: string[];
   lastSyncOkUnixMs: number;
   lastSyncError: string | null;
   lastSyncSucceeded: boolean;

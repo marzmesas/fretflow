@@ -5,7 +5,7 @@ import {
   type StoredAccountRecord,
 } from "./account-store.js";
 
-type BillingOfferId = "pro" | "blues_pack" | "fingerstyle_pack";
+export type BillingOfferId = "pro" | "blues_pack" | "fingerstyle_pack";
 type BillingActionKind = "checkout" | "billing_portal";
 type BillingMode = "subscription" | "one_time";
 type BillingBlockedReason =
@@ -126,6 +126,16 @@ function isBillingOfferId(value: unknown): value is BillingOfferId {
   return value === "pro" || value === "blues_pack" || value === "fingerstyle_pack";
 }
 
+export function isOneTimeOfferId(value: unknown): value is BillingOfferId {
+  return isBillingOfferId(value) && CHECKOUT_OFFERS[value].billingMode === "one_time";
+}
+
+/** The offer whose configured STRIPE_PRICE_* env matches `priceId`, or null if none does. */
+export function offerIdForPriceId(priceId: string): BillingOfferId | null {
+  const offer = Object.values(CHECKOUT_OFFERS).find((o) => normalizeUrlEnv(o.priceEnvKey) === priceId);
+  return offer?.offerId ?? null;
+}
+
 function getOfferConfig(offerId: BillingOfferId): CheckoutOfferConfig {
   return CHECKOUT_OFFERS[offerId];
 }
@@ -169,20 +179,28 @@ function resolveStoredBillingAccount(input: {
 async function ensureStripeCustomerId(
   stripe: Stripe,
   account: StoredAccountRecord,
-  accountLabel: string | null | undefined,
 ): Promise<string> {
   const existingCustomerId = account.stripeCustomerId?.trim();
   if (existingCustomerId) {
     return existingCustomerId;
   }
-  const customer = await stripe.customers.create({
-    email: account.email,
-    name: accountLabelMetadata(accountLabel ?? account.displayName),
-    metadata: {
-      accountId: account.accountId,
-      source: "fretflow_server_scaffold",
+  // The idempotency key makes concurrent first checkouts get the same customer (Stripe keeps keys 24h;
+  // after that the stored id below is used). Reusing a key with different params is a Stripe error, so
+  // every param comes from the stored account, never from the request.
+  const customer = await stripe.customers.create(
+    {
+      email: account.email,
+      name: accountLabelMetadata(account.displayName),
+      metadata: {
+        accountId: account.accountId,
+        source: "fretflow_server_scaffold",
+      },
     },
-  });
+    { idempotencyKey: `fretflow-customer-${account.accountId}` },
+  );
+  // Another request may have stored a customer while we awaited; keep that one.
+  const storedCustomerId = getStoredAccount(account.accountId)?.stripeCustomerId?.trim();
+  if (storedCustomerId) return storedCustomerId;
   assignStripeCustomerId(account.accountId, customer.id);
   return customer.id;
 }
@@ -256,7 +274,7 @@ export async function createCheckoutSessionPayload(
       offer.billingMode,
     );
   }
-  const customerId = await ensureStripeCustomerId(stripe, account, request.accountLabel);
+  const customerId = await ensureStripeCustomerId(stripe, account);
   const session = await stripe.checkout.sessions.create({
     mode: offer.billingMode === "subscription" ? "subscription" : "payment",
     customer: customerId,
@@ -321,7 +339,7 @@ export async function createBillingPortalPayload(
       null,
     );
   }
-  const customerId = await ensureStripeCustomerId(stripe, account, account.displayName);
+  const customerId = await ensureStripeCustomerId(stripe, account);
   const session = await stripe.billingPortal.sessions.create({
     customer: customerId,
     return_url: returnUrl,

@@ -174,6 +174,11 @@ fn token_for(s: &StoredSession, now_ms: u64) -> Option<String> {
     s.session_token.clone()
 }
 
+/// Bearer token for protected API calls, or None when signed out / dev / expired.
+pub(crate) fn current_auth_token(app: &AppHandle) -> Option<String> {
+    token_for(&load_stored(app).ok()?, now_unix_ms())
+}
+
 fn to_app_session(s: &StoredSession) -> AppSession {
     let signed_in = s
         .kind
@@ -385,6 +390,7 @@ pub fn sign_out(app: AppHandle) -> Result<AppSession, String> {
     if path.exists() {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
     }
+    crate::subscription::reset_cached_subscription(&app)?;
     get_session(app)
 }
 

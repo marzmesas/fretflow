@@ -241,6 +241,7 @@
       codeSent = false;
       signInCode = "";
       await refreshAuthToken();
+      await syncSubscription();
       refreshProfile(session, subscription);
       void refreshRemoteProfile();
       void refreshRemoteLibrary();
@@ -717,6 +718,11 @@
     window.open(url, "_blank", "noopener,noreferrer");
   }
 
+  /** After the browser flow, resync once when the user returns to the app window. */
+  function syncOnNextFocus(): void {
+    window.addEventListener("focus", () => void syncSubscription(), { once: true });
+  }
+
   async function startCheckout(offerId: BillingOfferId): Promise<void> {
     const apiBaseUrl = subscriptionApiBase.trim();
     if (apiBaseUrl === "") {
@@ -742,6 +748,7 @@
         return;
       }
       await openBillingUrl(result.launchUrl);
+      syncOnNextFocus();
       billingActionStatus = `${result.summary} Opened in your browser.`;
     } catch (e) {
       billingActionStatus = e instanceof Error ? e.message : String(e);
@@ -797,6 +804,7 @@
         return;
       }
       await openBillingUrl(result.launchUrl);
+      syncOnNextFocus();
       billingActionStatus = `${result.summary} Opened in your browser.`;
     } catch (e) {
       billingActionStatus = e instanceof Error ? e.message : String(e);

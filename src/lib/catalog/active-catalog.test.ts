@@ -27,6 +27,7 @@ function makeSubscription(overrides: Partial<SubscriptionState> = {}): Subscript
     subscriptionStatus: "none",
     tier: null,
     validUntilUnixMs: null,
+    ownedOfferIds: [],
     lastSyncOkUnixMs: 0,
     lastSyncError: null,
     lastSyncSucceeded: false,

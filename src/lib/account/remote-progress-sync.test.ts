@@ -46,6 +46,7 @@ describe("remote progress auto sync", () => {
     subscriptionStatus: "active",
     tier: "pro",
     validUntilUnixMs: null,
+    ownedOfferIds: [],
     lastSyncOkUnixMs: 1,
     lastSyncError: null,
     lastSyncSucceeded: true,

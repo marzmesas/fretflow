@@ -80,6 +80,28 @@ const MIGRATIONS = [
     count INTEGER NOT NULL,
     window_start_unix_ms INTEGER NOT NULL
   );`,
+  `CREATE INDEX accounts_stripe_customer_id ON accounts(stripe_customer_id);
+  CREATE TABLE subscriptions (
+    account_id TEXT PRIMARY KEY REFERENCES accounts(account_id) ON DELETE CASCADE,
+    stripe_subscription_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    tier TEXT,
+    valid_until_unix_ms INTEGER,
+    stripe_event_created INTEGER NOT NULL,
+    updated_at_unix_ms INTEGER NOT NULL
+  );
+  CREATE TABLE purchases (
+    stripe_checkout_session_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    offer_id TEXT NOT NULL,
+    created_at_unix_ms INTEGER NOT NULL
+  );
+  CREATE INDEX purchases_account_id ON purchases(account_id);
+  CREATE TABLE stripe_events (
+    event_id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    processed_at_unix_ms INTEGER NOT NULL
+  );`,
 ];
 
 // ponytail: single process per DB file. Callers' read-modify-write (e.g. library revision checks) is
@@ -458,4 +480,95 @@ export function recordSignInFailure(email: string, failure: StoredSignInFailure)
 
 export function clearSignInFailure(email: string): void {
   openAccountStore().prepare("DELETE FROM sign_in_failures WHERE email = ?").run(email);
+}
+
+export type StoredSubscription = {
+  accountId: string;
+  stripeSubscriptionId: string;
+  status: string;
+  tier: string | null;
+  validUntilUnixMs: number | null;
+  stripeEventCreated: number;
+  updatedAtUnixMs: number;
+};
+
+export function findAccountIdByStripeCustomerId(stripeCustomerId: string): string | null {
+  const row = openAccountStore()
+    .prepare("SELECT account_id FROM accounts WHERE stripe_customer_id = ?")
+    .get(stripeCustomerId) as { account_id: string } | undefined;
+  return row?.account_id ?? null;
+}
+
+export function getStoredSubscription(accountId: string): StoredSubscription | null {
+  const row = openAccountStore().prepare("SELECT * FROM subscriptions WHERE account_id = ?").get(accountId) as
+    | {
+        account_id: string;
+        stripe_subscription_id: string;
+        status: string;
+        tier: string | null;
+        valid_until_unix_ms: number | null;
+        stripe_event_created: number;
+        updated_at_unix_ms: number;
+      }
+    | undefined;
+  return row == null
+    ? null
+    : {
+        accountId: row.account_id,
+        stripeSubscriptionId: row.stripe_subscription_id,
+        status: row.status,
+        tier: row.tier,
+        validUntilUnixMs: row.valid_until_unix_ms,
+        stripeEventCreated: row.stripe_event_created,
+        updatedAtUnixMs: row.updated_at_unix_ms,
+      };
+}
+
+export function upsertStoredSubscription(s: StoredSubscription): void {
+  openAccountStore()
+    .prepare(
+      `INSERT OR REPLACE INTO subscriptions (account_id, stripe_subscription_id, status, tier, valid_until_unix_ms,
+         stripe_event_created, updated_at_unix_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(s.accountId, s.stripeSubscriptionId, s.status, s.tier, s.validUntilUnixMs, s.stripeEventCreated, s.updatedAtUnixMs);
+}
+
+/** Records a one-time purchase; a repeated checkout session id is ignored. */
+export function addStoredPurchase(p: {
+  stripeCheckoutSessionId: string;
+  accountId: string;
+  offerId: string;
+  createdAtUnixMs: number;
+}): void {
+  openAccountStore()
+    .prepare(
+      `INSERT OR IGNORE INTO purchases (stripe_checkout_session_id, account_id, offer_id, created_at_unix_ms)
+       VALUES (?, ?, ?, ?)`,
+    )
+    .run(p.stripeCheckoutSessionId, p.accountId, p.offerId, p.createdAtUnixMs);
+}
+
+export function listOwnedOfferIds(accountId: string): string[] {
+  return (
+    openAccountStore()
+      .prepare("SELECT DISTINCT offer_id FROM purchases WHERE account_id = ? ORDER BY offer_id")
+      .all(accountId) as { offer_id: string }[]
+  ).map((r) => r.offer_id);
+}
+
+/**
+ * Runs `apply` at most once per Stripe event id, in one transaction with the event record.
+ * Returns false (without calling `apply`) for an already-processed event. If `apply` throws,
+ * nothing is recorded, so a redelivery is processed again.
+ */
+export function applyStripeEventOnce(eventId: string, type: string, apply: () => void): boolean {
+  const conn = openAccountStore();
+  return inTransaction(conn, () => {
+    const { changes } = conn
+      .prepare("INSERT OR IGNORE INTO stripe_events (event_id, type, processed_at_unix_ms) VALUES (?, ?, ?)")
+      .run(eventId, type, Date.now());
+    if (Number(changes) === 0) return false;
+    apply();
+    return true;
+  });
 }

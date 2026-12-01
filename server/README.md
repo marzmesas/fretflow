@@ -25,8 +25,8 @@ npm run dev
 - Analytics batch intake: `POST /api/v1/analytics/batch`
 - Stripe Checkout session scaffold: `POST /api/v1/billing/checkout-session`
 - Stripe Billing Portal / recovery scaffold: `POST /api/v1/billing/recovery-session`
-- Subscription (for `sync_subscription_now` when you wire it; no checkout in the product UI yet): `GET /api/v1/subscription`
-- Stripe: `POST /api/stripe/webhook` (raw body). Set `STRIPE_WEBHOOK_SECRET` + `STRIPE_SECRET_KEY` to verify signatures; otherwise the handler logs and returns `{ received: true, verified: false }` for local testing.
+- Subscription (desktop `sync_subscription_now`; requires `Authorization: Bearer <sessionToken>`): `GET /api/v1/subscription` — see Billing below
+- Stripe: `POST /api/stripe/webhook` (raw body) — see Billing below.
 
 `GET /api/v1/catalog` is intentionally narrow right now:
 
@@ -78,14 +78,36 @@ npm run dev
 - read and write recent session history plus learning-path progress summaries
 - keep per-device presets, saved loops, and calibration state local for now
 
-Set `MOCK_SUBSCRIPTION_STATUS=active` to simulate a paid plan while the real billing integration is built.
-Use `MOCK_VALID_UNTIL_DAYS=14` to preview trial ends, renewals, or cancellation windows in the desktop UI.
+Set `MOCK_SUBSCRIPTION_STATUS=active` (with optional `MOCK_TIER`, `MOCK_VALID_UNTIL_DAYS=14`) to override the stored subscription status in `GET /api/v1/subscription` while previewing the desktop UI. The override applies only when `NODE_ENV` is not `production`; leave `MOCK_SUBSCRIPTION_STATUS` empty to serve the real stored state.
 Set `MOCK_PREMIUM_PLAYABLE=true` to let the remote catalog advertise playable premium rows for entitlement testing.
 Set the `STRIPE_PRICE_*`, `STRIPE_CHECKOUT_*`, and `STRIPE_BILLING_PORTAL_RETURN_URL` env vars to enable real Stripe Checkout and Billing Portal launches from the desktop Account page.
 
+## Billing
+
+`GET /api/v1/subscription` (bearer token required, 401 `{ "error": "unauthorized" }` otherwise) returns the signed-in account's state from the database:
+
+```json
+{ "schemaVersion": 1, "status": "active", "tier": "pro", "validUntilUnixMs": 1767225600000, "ownedOfferIds": ["blues_pack"] }
+```
+
+- `status`: `active | trialing | past_due | canceling | canceled | none` (`none` when the account has no subscription). Stripe mapping: `active` + `cancel_at_period_end` → `canceling`; `past_due`/`unpaid` → `past_due`; `canceled`/`incomplete_expired` → `canceled`; `incomplete`/`paused`/other → `none`.
+- `tier`: `pro` (the only subscription product), or `null` without a subscription.
+- `validUntilUnixMs`: current period end, or the cancellation date (`cancel_at`) while `canceling`.
+- `ownedOfferIds`: one-time packs bought (`blues_pack`, `fingerstyle_pack`).
+
+`POST /api/stripe/webhook` applies events only when `STRIPE_WEBHOOK_SECRET` + `STRIPE_SECRET_KEY` are set and the signature verifies (bad signature → 400). Without the secret it logs the event type and returns `{ received: true, verified: false }` without touching the database — never run production without it. Point the Stripe webhook endpoint at these events:
+
+- `customer.subscription.created` / `.updated` / `.deleted` — the account is found by `stripe_customer_id`; `.deleted` stores `canceled`. An event older (`event.created`) than the last one applied for that account is ignored, so out-of-order delivery cannot roll state back; an ending subscription does not overwrite a different subscription that is still live.
+- `checkout.session.completed` with `mode=payment` and `payment_status=paid` — records the purchase of `metadata.offerId` (must be a one-time offer). The account is found by the session's customer, falling back to `metadata.accountId`.
+- Any other event is recorded and acknowledged.
+
+Idempotency: each event id is recorded in `stripe_events` in the same transaction as its effects, so a redelivered event is applied once. If processing fails the transaction rolls back and the route returns 500, so Stripe retries. An event for a customer with no matching account is logged as a warning and acknowledged (200) without recording it; it can be resent from the Stripe dashboard once the account exists.
+
+The period end is read from `subscription.current_period_end` (the field in the pinned API version `2025-02-24.acacia`), falling back to `items.data[0].current_period_end` for endpoints set to newer API versions.
+
 ## Storage
 
-Accounts, sessions, pending sign-in codes and sign-in failure counters live in a SQLite database at `server/.data/fretflow.db` (or `$FRETFLOW_DATA_DIR/fretflow.db`), using Node's built-in `node:sqlite` — hence Node >= 22.13. Node prints an `ExperimentalWarning` for it on startup; that is expected.
+Accounts, sessions, pending sign-in codes, sign-in failure counters, subscriptions, purchases and processed Stripe event ids live in a SQLite database at `server/.data/fretflow.db` (or `$FRETFLOW_DATA_DIR/fretflow.db`), using Node's built-in `node:sqlite` — hence Node >= 22.13. Node prints an `ExperimentalWarning` for it on startup; that is expected.
 
 - The schema is versioned with `PRAGMA user_version`; migrations run automatically when the server starts.
 - Upgrading from the old JSON store: on first start, if the database has no accounts and `accounts.json` exists in the data dir, all valid accounts and unexpired sessions are imported in one transaction and the file is renamed to `accounts.json.migrated-<unix ms>`. If the file can't be read or imported, the server refuses to start and leaves the file untouched — fix it or move it aside, then restart.

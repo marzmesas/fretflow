@@ -1,12 +1,12 @@
 /**
- * Phase 5 scaffold: health, subscription stub for the desktop app to sync against,
- * and Stripe webhook endpoint (verified when STRIPE_WEBHOOK_SECRET is set).
+ * Fretflow API: health, auth, account sync, the DB-backed subscription for the desktop app,
+ * and the Stripe webhook (applied only when verified with STRIPE_WEBHOOK_SECRET).
  */
 import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { fileURLToPath } from "node:url";
 import Stripe from "stripe";
-import { openAccountStore } from "./account-store.js";
+import { getStoredSubscription, listOwnedOfferIds, openAccountStore } from "./account-store.js";
 import { isAnalyticsBatchV1 } from "./analytics.js";
 import { resolveSession, revokeSession, startEmailSignIn, verifyEmailSignIn } from "./auth.js";
 import {
@@ -14,6 +14,7 @@ import {
   createCheckoutSessionPayload,
 } from "./billing.js";
 import { buildMockCatalogPayload } from "./catalog.js";
+import { applyStripeEvent } from "./stripe-events.js";
 import {
   buildPreviewUserProfilePayload,
   getCurrentUserProfilePayload,
@@ -30,8 +31,6 @@ import {
 } from "./progress-state.js";
 
 const PORT = Number(process.env.PORT) || 8787;
-const MOCK_SUBSCRIPTION_STATUS = (process.env.MOCK_SUBSCRIPTION_STATUS ?? "none").toLowerCase();
-const MOCK_VALID_UNTIL_DAYS = Number(process.env.MOCK_VALID_UNTIL_DAYS ?? "0");
 const stripeSecret = process.env.STRIPE_SECRET_KEY;
 const stripe = stripeSecret ? new Stripe(stripeSecret) : null;
 
@@ -61,21 +60,32 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "fretflow-server", version: "0.1.0" });
 });
 
-/** Desktop app sync target — replace with DB-backed logic later. */
-app.get("/api/v1/subscription", (_req, res) => {
-  const allowed = new Set(["active", "trialing", "past_due", "canceling", "canceled", "none"]);
-  const status = allowed.has(MOCK_SUBSCRIPTION_STATUS) ? MOCK_SUBSCRIPTION_STATUS : "none";
-  const tier =
-    process.env.MOCK_TIER && process.env.MOCK_TIER.trim() !== "" ? process.env.MOCK_TIER : null;
-  const validUntilUnixMs =
-    Number.isFinite(MOCK_VALID_UNTIL_DAYS) && MOCK_VALID_UNTIL_DAYS !== 0
-      ? Date.now() + MOCK_VALID_UNTIL_DAYS * 86_400_000
-      : null;
+const SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "canceling", "canceled", "none"]);
+
+/** Dev-only MOCK_* subscription override; never applies in production. */
+function mockSubscription(): { status: string; tier: string | null; validUntilUnixMs: number | null } | null {
+  const mockStatus = process.env.MOCK_SUBSCRIPTION_STATUS?.trim().toLowerCase() ?? "";
+  if (process.env.NODE_ENV === "production" || mockStatus === "") return null;
+  const days = Number(process.env.MOCK_VALID_UNTIL_DAYS ?? "0");
+  return {
+    status: SUBSCRIPTION_STATUSES.has(mockStatus) ? mockStatus : "none",
+    tier: process.env.MOCK_TIER?.trim() || null,
+    validUntilUnixMs: Number.isFinite(days) && days !== 0 ? Date.now() + days * 86_400_000 : null,
+  };
+}
+
+/** Desktop app sync target: the signed-in account's subscription and owned one-time offers. */
+app.get("/api/v1/subscription", requireAuth, (req, res) => {
+  const accountId = String(req.query.accountId);
+  const sub = getStoredSubscription(accountId);
   res.json({
     schemaVersion: 1,
-    status,
-    tier,
-    validUntilUnixMs,
+    ...(mockSubscription() ?? {
+      status: sub?.status ?? "none",
+      tier: sub?.tier ?? null,
+      validUntilUnixMs: sub?.validUntilUnixMs ?? null,
+    }),
+    ownedOfferIds: listOwnedOfferIds(accountId),
   });
 });
 
@@ -238,7 +248,13 @@ app.post(
   (req, res) => {
     const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
     if (!webhookSecret) {
-      console.warn("[fretflow-server] STRIPE_WEBHOOK_SECRET unset — webhook not verified (dev only)");
+      if (process.env.NODE_ENV === "production") {
+        // Fail closed: a 503 keeps Stripe retrying instead of acknowledging payments we never applied.
+        console.error("[fretflow-server] STRIPE_WEBHOOK_SECRET unset in production — refusing webhook");
+        return res.status(503).json({ error: "Webhook secret not configured" });
+      }
+      // Unverified payloads are untrusted: this path only logs and never writes to the database.
+      console.warn("[fretflow-server] STRIPE_WEBHOOK_SECRET unset — webhook not verified or applied (dev only)");
       try {
         const parsed = JSON.parse(req.body.toString());
         console.info("[fretflow-server] stripe webhook (unsigned dev):", parsed?.type ?? "?");
@@ -262,9 +278,15 @@ app.post(
       console.warn("[fretflow-server] webhook signature failed:", msg);
       return res.status(400).json({ error: "Invalid signature" });
     }
-    console.info("[fretflow-server] stripe event:", event.type, event.id);
-    // TODO: update subscription state in DB, notify clients, etc.
-    return res.json({ received: true, verified: true, type: event.type });
+    try {
+      const result = applyStripeEvent(event);
+      console.info("[fretflow-server] stripe event:", event.type, event.id, result);
+      return res.json({ received: true, verified: true, type: event.type, result });
+    } catch (e) {
+      // Nothing was recorded; a 500 makes Stripe redeliver.
+      console.error("[fretflow-server] stripe event failed:", event.type, event.id, e);
+      return res.status(500).json({ error: "Webhook processing failed" });
+    }
   },
 );
 

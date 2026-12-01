@@ -30,6 +30,8 @@ struct SubscriptionPayload {
     tier: Option<String>,
     #[serde(default)]
     valid_until_unix_ms: Option<u64>,
+    #[serde(default)]
+    owned_offer_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +78,7 @@ pub struct SubscriptionState {
     pub subscription_status: String,
     pub tier: Option<String>,
     pub valid_until_unix_ms: Option<u64>,
+    pub owned_offer_ids: Vec<String>,
     pub last_sync_ok_unix_ms: u64,
     pub last_sync_error: Option<String>,
     /// The last sync attempt returned HTTP 2xx with a parseable body (may be stale until you sync again).
@@ -136,9 +139,14 @@ fn was_paid_status(status: &str) -> bool {
 
 fn compute_state(cache: &SubscriptionCache, last_sync_succeeded: bool) -> SubscriptionState {
     let sub = cache.last_subscription.clone();
-    let (subscription_status, tier, valid_until) = match &sub {
-        Some(s) => (s.status.clone(), s.tier.clone(), s.valid_until_unix_ms),
-        None => ("unknown".into(), None, None),
+    let (subscription_status, tier, valid_until, owned_offer_ids) = match &sub {
+        Some(s) => (
+            s.status.clone(),
+            s.tier.clone(),
+            s.valid_until_unix_ms,
+            s.owned_offer_ids.clone(),
+        ),
+        None => ("unknown".into(), None, None, Vec::new()),
     };
 
     let grace_ms = (cache.grace_days as u64).saturating_mul(86_400_000);
@@ -170,12 +178,35 @@ fn compute_state(cache: &SubscriptionCache, last_sync_succeeded: bool) -> Subscr
         subscription_status,
         tier,
         valid_until_unix_ms: valid_until,
+        owned_offer_ids,
         last_sync_ok_unix_ms: cache.last_sync_ok_unix_ms,
         last_sync_error: cache.last_sync_error.clone(),
         last_sync_succeeded,
         offline_grace_active,
         entitled,
     }
+}
+
+/// Records an authoritative "no subscription" result (signed out / expired session):
+/// not entitled and no offline grace, because the sync is marked as succeeded.
+fn apply_authoritative_none(cache: &mut SubscriptionCache, error: Option<String>, now_ms: u64) {
+    cache.last_subscription = Some(SubscriptionPayload {
+        schema_version: 1,
+        status: "none".into(),
+        tier: None,
+        valid_until_unix_ms: None,
+        owned_offer_ids: Vec::new(),
+    });
+    cache.last_sync_ok_unix_ms = now_ms;
+    cache.last_sync_error = error;
+    cache.last_sync_succeeded = true;
+}
+
+/// Called on sign-out so a signed-out user is not shown as entitled.
+pub(crate) fn reset_cached_subscription(app: &AppHandle) -> Result<(), String> {
+    let mut cache = load_cache(app)?;
+    apply_authoritative_none(&mut cache, None, now_unix_ms());
+    save_cache(app, &cache)
 }
 
 #[derive(Deserialize)]
@@ -214,12 +245,18 @@ pub fn sync_subscription_now(app: AppHandle) -> Result<SubscriptionState, String
     let base = normalize_base(&api_base(&cache));
     let url = format!("{base}/api/v1/subscription");
 
+    let Some(token) = crate::session::current_auth_token(&app) else {
+        apply_authoritative_none(&mut cache, None, now_unix_ms());
+        save_cache(&app, &cache)?;
+        return Ok(compute_state(&cache, true));
+    };
+
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let result = client.get(&url).send();
+    let result = client.get(&url).bearer_auth(token).send();
 
     match result {
         Ok(resp) => {
@@ -238,6 +275,14 @@ pub fn sync_subscription_now(app: AppHandle) -> Result<SubscriptionState, String
                 }
                 save_cache(&app, &cache)?;
                 Ok(compute_state(&cache, cache.last_sync_succeeded))
+            } else if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                apply_authoritative_none(
+                    &mut cache,
+                    Some("Session expired. Sign in again.".into()),
+                    now_unix_ms(),
+                );
+                save_cache(&app, &cache)?;
+                Ok(compute_state(&cache, true))
             } else {
                 let status = resp.status();
                 let err = format!("HTTP {status}");
@@ -270,6 +315,7 @@ mod tests {
                 status: "active".into(),
                 tier: Some("pro".into()),
                 valid_until_unix_ms: None,
+                owned_offer_ids: Vec::new(),
             }),
             grace_days: 7,
             ..Default::default()
@@ -296,6 +342,7 @@ mod tests {
                 status: "active".into(),
                 tier: None,
                 valid_until_unix_ms: None,
+                owned_offer_ids: Vec::new(),
             }),
             last_sync_succeeded: true,
             ..Default::default()
@@ -303,5 +350,45 @@ mod tests {
         let s = compute_state(&cache, true);
         assert!(s.entitled);
         assert!(!s.offline_grace_active);
+    }
+
+    #[test]
+    fn authoritative_none_is_not_entitled_and_has_no_grace() {
+        let now = now_unix_ms();
+        let mut cache = SubscriptionCache {
+            last_sync_ok_unix_ms: now,
+            last_subscription: Some(SubscriptionPayload {
+                schema_version: 1,
+                status: "active".into(),
+                tier: Some("pro".into()),
+                valid_until_unix_ms: None,
+                owned_offer_ids: vec!["blues_pack".into()],
+            }),
+            last_sync_succeeded: true,
+            ..Default::default()
+        };
+        apply_authoritative_none(
+            &mut cache,
+            Some("Session expired. Sign in again.".into()),
+            now,
+        );
+        let s = compute_state(&cache, cache.last_sync_succeeded);
+        assert!(!s.entitled);
+        assert!(!s.offline_grace_active);
+        assert_eq!(s.subscription_status, "none");
+        assert!(s.owned_offer_ids.is_empty());
+        assert_eq!(
+            s.last_sync_error.as_deref(),
+            Some("Session expired. Sign in again.")
+        );
+    }
+
+    #[test]
+    fn payload_without_owned_offer_ids_deserializes() {
+        let p: SubscriptionPayload = serde_json::from_str(r#"{"status":"active"}"#).unwrap();
+        assert!(p.owned_offer_ids.is_empty());
+        let p: SubscriptionPayload =
+            serde_json::from_str(r#"{"status":"active","ownedOfferIds":["a"]}"#).unwrap();
+        assert_eq!(p.owned_offer_ids, vec!["a"]);
     }
 }
