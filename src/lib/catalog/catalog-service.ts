@@ -1,7 +1,7 @@
 import type { CatalogSkillTag, CatalogTechniqueTag, CatalogTrackStub } from "./types";
 import type { CatalogSourceMode } from "./catalog-source";
 import {
-  buildMockRemoteCatalogPayload,
+  buildBundledCatalogPayload,
   normalizeRemoteCatalogPayload,
   type RemoteCatalogPayloadV1,
   type RemoteCatalogMigrationTarget,
@@ -22,6 +22,8 @@ export type LoadCatalogSnapshotOptions = {
   apiBaseUrl?: string | null;
   fetchImpl?: typeof fetch;
 };
+
+const REMOTE_CATALOG_TIMEOUT_MS = 8000;
 
 const cachedSnapshots = new Map<string, CatalogSnapshot>();
 const pendingSnapshots = new Map<string, Promise<CatalogSnapshot>>();
@@ -53,7 +55,7 @@ function cacheKey(sourceMode: CatalogSourceMode, apiBaseUrl?: string | null): st
 }
 
 function buildLocalCatalogSnapshot(): CatalogSnapshot {
-  return buildCatalogSnapshot(buildMockRemoteCatalogPayload(), "local_seed");
+  return buildCatalogSnapshot(buildBundledCatalogPayload(), "local_seed");
 }
 
 async function loadRemoteCatalogPayload(
@@ -61,7 +63,9 @@ async function loadRemoteCatalogPayload(
   fetchImpl: typeof fetch,
 ): Promise<RemoteCatalogPayloadV1> {
   const normalizedBase = apiBaseUrl.trim().replace(/\/+$/, "");
-  const response = await fetchImpl(`${normalizedBase}/api/v1/catalog`);
+  const response = await fetchImpl(`${normalizedBase}/api/v1/catalog`, {
+    signal: AbortSignal.timeout(REMOTE_CATALOG_TIMEOUT_MS),
+  });
   if (!response.ok) {
     throw new Error(`catalog fetch failed: ${response.status}`);
   }
@@ -106,16 +110,33 @@ export async function loadCatalogSnapshot(
     return pendingSnapshot;
   }
   const nextPendingSnapshot = Promise.resolve().then(async () => {
-    if (sourceMode === "remote_api" && (options.apiBaseUrl?.trim() ?? "") !== "") {
-      const payload = await loadRemoteCatalogPayload(options.apiBaseUrl ?? "", options.fetchImpl ?? fetch);
-      return buildCatalogSnapshot(payload, "remote_api");
+    try {
+      if (sourceMode === "remote_api" && (options.apiBaseUrl?.trim() ?? "") !== "") {
+        try {
+          const payload = await loadRemoteCatalogPayload(options.apiBaseUrl ?? "", options.fetchImpl ?? fetch);
+          const snapshot = buildCatalogSnapshot(payload, "remote_api");
+          if (snapshot.tracks.length === 0) {
+            throw new Error("catalog payload has no valid tracks");
+          }
+          cachedSnapshots.set(key, snapshot);
+          currentSnapshotKey = key;
+          return snapshot;
+        } catch (error) {
+          // Not cached under the remote key, so the next call retries the remote.
+          console.warn("[catalog] remote catalog unavailable, using built-in catalog:", error);
+          return buildLocalCatalogSnapshot();
+        }
+      }
+      const snapshot = buildLocalCatalogSnapshot();
+      cachedSnapshots.set(key, snapshot);
+      currentSnapshotKey = key;
+      return snapshot;
+    } finally {
+      // A forceRefresh may have replaced this entry; only clear our own.
+      if (pendingSnapshots.get(key) === nextPendingSnapshot) {
+        pendingSnapshots.delete(key);
+      }
     }
-    return buildLocalCatalogSnapshot();
-  }).then((snapshot) => {
-    cachedSnapshots.set(key, snapshot);
-    currentSnapshotKey = key;
-    pendingSnapshots.delete(key);
-    return snapshot;
   });
   pendingSnapshots.set(key, nextPendingSnapshot);
   return nextPendingSnapshot;

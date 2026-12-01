@@ -118,7 +118,7 @@ export function normalizeRemoteCatalogPayload(
   };
 }
 
-export function buildMockRemoteCatalogPayload(): RemoteCatalogPayloadV1 {
+export function buildBundledCatalogPayload(): RemoteCatalogPayloadV1 {
   return {
     ...STATIC_REMOTE_CATALOG_SEED,
     migrationTarget: {

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getCatalogMigrationTarget,
   getCatalogSnapshot,
@@ -6,7 +6,26 @@ import {
   loadCatalogSnapshot,
 } from "./catalog-service";
 
+const REMOTE = { sourceMode: "remote_api", apiBaseUrl: "http://127.0.0.1:8787" } as const;
+const okPayload = {
+  schemaVersion: 1,
+  tracks: [
+    {
+      id: "remote-track",
+      title: "Remote Track",
+      artist: "Fretflow",
+      tier: "free",
+      practiceChartKey: "bundled",
+      bundledChartFile: "remote-track.json",
+    },
+  ],
+};
+const jsonFetch = (ok: boolean, body: unknown, status = 200) =>
+  vi.fn(async () => ({ ok, status, json: async () => body })) as unknown as typeof fetch;
+
 describe("catalog-service", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it("returns a sync snapshot with catalog metadata", () => {
     invalidateCatalogSnapshot();
     const snapshot = getCatalogSnapshot();
@@ -141,5 +160,50 @@ describe("catalog-service", () => {
 
     expect(getCatalogSnapshot().sourceMode).toBe("remote_api");
     expect(getCatalogSnapshot().tracks[0]?.id).toBe(snapshot.tracks[0]?.id);
+  });
+
+  it("falls back to the built-in catalog when the remote fetch rejects, then retries", async () => {
+    invalidateCatalogSnapshot();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchImpl = vi.fn(async () => {
+      throw new Error("offline");
+    }) as unknown as typeof fetch;
+    const first = await loadCatalogSnapshot({ ...REMOTE, fetchImpl });
+    expect(first.sourceMode).toBe("local_seed");
+    expect(first.tracks.length).toBeGreaterThan(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+    await loadCatalogSnapshot({ ...REMOTE, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("falls back on a non-ok response", async () => {
+    invalidateCatalogSnapshot();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const snapshot = await loadCatalogSnapshot({ ...REMOTE, fetchImpl: jsonFetch(false, {}, 503) });
+    expect(snapshot.sourceMode).toBe("local_seed");
+    expect(snapshot.tracks.length).toBeGreaterThan(0);
+  });
+
+  it("falls back when the payload has no valid tracks", async () => {
+    invalidateCatalogSnapshot();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const snapshot = await loadCatalogSnapshot({
+      ...REMOTE,
+      fetchImpl: jsonFetch(true, { schemaVersion: 1, tracks: [{ nope: true }] }),
+    });
+    expect(snapshot.sourceMode).toBe("local_seed");
+    expect(snapshot.tracks.length).toBeGreaterThan(0);
+  });
+
+  it("caches a successful remote snapshot and passes an abort signal", async () => {
+    invalidateCatalogSnapshot();
+    const fetchImpl = jsonFetch(true, okPayload);
+    const first = await loadCatalogSnapshot({ ...REMOTE, fetchImpl });
+    const second = await loadCatalogSnapshot({ ...REMOTE, fetchImpl });
+    expect(first.sourceMode).toBe("remote_api");
+    expect(second).toBe(first);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const init = vi.mocked(fetchImpl).mock.calls[0]?.[1];
+    expect(init?.signal).toBeInstanceOf(AbortSignal);
   });
 });
