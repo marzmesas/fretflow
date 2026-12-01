@@ -113,3 +113,12 @@ Accounts, sessions, pending sign-in codes, sign-in failure counters, subscriptio
 - Upgrading from the old JSON store: on first start, if the database has no accounts and `accounts.json` exists in the data dir, all valid accounts and unexpired sessions are imported in one transaction and the file is renamed to `accounts.json.migrated-<unix ms>`. If the file can't be read or imported, the server refuses to start and leaves the file untouched — fix it or move it aside, then restart.
 - Backups: with the server stopped, copy `fretflow.db` together with `fretflow.db-wal` if present (it holds recent writes), or take a live copy with `sqlite3 server/.data/fretflow.db ".backup backup.db"`.
 - One server process per database file.
+
+## Hosting
+
+- `CORS_ORIGINS`: comma-separated browser origins allowed to call the API. Unset = `tauri://localhost`, `http://tauri.localhost`, plus `http://localhost:1420` / `http://127.0.0.1:1420` when `NODE_ENV` is not `production`. Requests without an `Origin` header (Rust backend, Stripe) are always allowed; a disallowed origin gets no CORS headers.
+- `TRUST_PROXY`: `1` (hops), `true`, `false`, or any Express trust-proxy value. Default: not trusted. **Set it behind a load balancer**, otherwise every client appears as the proxy's IP and shares one rate limit (and a spoofed `X-Forwarded-For` is only honoured when this is set).
+- `NODE_ENV=production`: adds `Strict-Transport-Security`; `MOCK_*` overrides are ignored; `AUTH_DEV_LOG_CODES` is ignored; the Stripe webhook returns 503 without `STRIPE_WEBHOOK_SECRET`; the dev CORS origins are dropped.
+- Every response carries `X-Content-Type-Options`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a locked-down CSP; `X-Powered-By` is off.
+- Rate limits (per client IP, fixed one-minute window, in-memory, so per process): `POST /api/v1/auth/start` 10, `POST /api/v1/auth/verify` 30, all other `/api/v1/*` 300. Over the limit: 429 `{ "error": "rate_limited", "retryAfterSec": n }` plus `Retry-After`. `/health` and the Stripe webhook are not limited. Running more than one process needs a shared store.
+- Errors are JSON: `invalid_json` (400), `payload_too_large` (413), `not_found` (404), `internal_error` (500, details only in server logs), `billing_provider_error` (502, Stripe error logged server-side).

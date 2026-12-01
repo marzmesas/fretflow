@@ -14,6 +14,14 @@ import {
   createCheckoutSessionPayload,
 } from "./billing.js";
 import { buildMockCatalogPayload } from "./catalog.js";
+import {
+  corsOptions,
+  errorHandler,
+  notFound,
+  parseTrustProxy,
+  rateLimit,
+  securityHeaders,
+} from "./http-guards.js";
 import { applyStripeEvent } from "./stripe-events.js";
 import {
   buildPreviewUserProfilePayload,
@@ -55,10 +63,23 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
 
 export const app = express();
 
-app.use(cors({ origin: true }));
+app.disable("x-powered-by");
+// Behind a load balancer set TRUST_PROXY, or every client shares the proxy's IP (and rate limit).
+app.set("trust proxy", parseTrustProxy(process.env.TRUST_PROXY));
+app.use(securityHeaders);
+app.use(cors(corsOptions()));
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "fretflow-server", version: "0.1.0" });
 });
+
+const authStartLimit = rateLimit({ windowMs: 60_000, max: 10, name: "auth-start" });
+const authVerifyLimit = rateLimit({ windowMs: 60_000, max: 30, name: "auth-verify" });
+const apiLimit = rateLimit({ windowMs: 60_000, max: 300, name: "api" });
+app.post("/api/v1/auth/start", authStartLimit);
+app.post("/api/v1/auth/verify", authVerifyLimit);
+app.use("/api/v1", (req, res, next) =>
+  req.method === "POST" && (req.path === "/auth/start" || req.path === "/auth/verify") ? next() : apiLimit(req, res, next),
+);
 
 const SUBSCRIPTION_STATUSES = new Set(["active", "trialing", "past_due", "canceling", "canceled", "none"]);
 
@@ -227,8 +248,8 @@ app.post("/api/v1/billing/checkout-session", express.json({ limit: "32kb" }), re
     const payload = await createCheckoutSessionPayload(req.body, stripe);
     return res.json(payload);
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    return res.status(500).json({ error: `Checkout session failed: ${message}` });
+    console.error("[fretflow-server] billing checkout failed", e);
+    return res.status(502).json({ error: "billing_provider_error" });
   }
 });
 
@@ -237,8 +258,8 @@ app.post("/api/v1/billing/recovery-session", express.json({ limit: "32kb" }), re
     const payload = await createBillingPortalPayload(req.body, stripe);
     return res.json(payload);
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    return res.status(500).json({ error: `Billing recovery failed: ${message}` });
+    console.error("[fretflow-server] billing recovery failed", e);
+    return res.status(502).json({ error: "billing_provider_error" });
   }
 });
 
@@ -289,6 +310,9 @@ app.post(
     }
   },
 );
+
+app.use(notFound);
+app.use(errorHandler);
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // Open the store (and run any accounts.json import) before listening, so a failed import stops startup.
