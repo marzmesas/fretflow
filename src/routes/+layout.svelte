@@ -16,6 +16,7 @@
   import { setDailyGoalSessions } from "$lib/practice-goals-storage";
   import type { AppSession, InputConnectionStatus, SubscriptionState } from "$lib/ipc";
   import { isTauri } from "$lib/tauri-env";
+  import { refreshAuthToken } from "$lib/account/auth-token";
 
   let { children } = $props();
 
@@ -168,6 +169,7 @@
   }
 
   onMount(() => {
+    void refreshAuthToken();
     void refreshShellState();
     if (isTauri()) {
       pollId = setInterval(() => void refreshShellState(), 2000);

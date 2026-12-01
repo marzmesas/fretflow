@@ -1,4 +1,5 @@
 import type { CatalogPremiumAccessId } from "../catalog/types";
+import { authHeaders } from "$lib/account/auth-token";
 
 export type BillingOfferId = Extract<CatalogPremiumAccessId, "pro" | "blues_pack" | "fingerstyle_pack">;
 export type BillingActionKind = "checkout" | "billing_portal";
@@ -120,6 +121,7 @@ async function postBillingAction<TPayload extends Record<string, unknown>>(
     method: "POST",
     headers: {
       "content-type": "application/json",
+      ...(await authHeaders()),
     },
     body: JSON.stringify(payload),
   });

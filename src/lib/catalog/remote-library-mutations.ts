@@ -5,6 +5,7 @@ import {
   RemoteLibraryWriteConflictError,
   type RemoteLibraryStateV1,
 } from "./remote-library";
+import { authHeaders } from "$lib/account/auth-token";
 
 export type RemoteLibraryMutationV1 =
   | {
@@ -56,6 +57,7 @@ export async function applyRemoteLibraryMutationBatch(
     method: "POST",
     headers: {
       "content-type": "application/json",
+      ...(await authHeaders()),
     },
     body: JSON.stringify({
       schemaVersion: 1,

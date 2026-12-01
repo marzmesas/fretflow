@@ -29,6 +29,10 @@ struct StoredSession {
     entitlements: Vec<String>,
     #[serde(default)]
     session_token: Option<String>,
+    #[serde(default)]
+    api_base_url: Option<String>,
+    #[serde(default)]
+    session_expires_at_unix_ms: Option<u64>,
 }
 
 fn schema_v1() -> u32 {
@@ -46,6 +50,8 @@ impl Default for StoredSession {
             signed_in_at_unix_ms: None,
             entitlements: Vec::new(),
             session_token: None,
+            api_base_url: None,
+            session_expires_at_unix_ms: None,
         }
     }
 }
@@ -60,9 +66,17 @@ pub struct DevSignInPayload {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RemoteSignInPayload {
+pub struct RequestCodePayload {
     pub api_base_url: String,
     pub email: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyCodePayload {
+    pub api_base_url: String,
+    pub email: String,
+    pub code: String,
     #[serde(default)]
     pub display_name: Option<String>,
 }
@@ -81,6 +95,7 @@ struct RemoteAuthSessionResponse {
     #[serde(default)]
     entitlements: Vec<String>,
     session_token: String,
+    session_expires_at_unix_ms: u64,
 }
 
 /// Session state exposed to the UI (versioned).
@@ -143,12 +158,29 @@ fn dev_entitlements() -> Vec<String> {
     ]
 }
 
+fn is_expired(s: &StoredSession, now_ms: u64) -> bool {
+    s.session_expires_at_unix_ms.is_some_and(|t| t <= now_ms)
+}
+
+/// Token for a non-dev, non-expired session; pure so it is testable without an `AppHandle`.
+fn token_for(s: &StoredSession, now_ms: u64) -> Option<String> {
+    if s.kind
+        .as_deref()
+        .is_none_or(|k| k.trim().is_empty() || k == "dev")
+        || is_expired(s, now_ms)
+    {
+        return None;
+    }
+    s.session_token.clone()
+}
+
 fn to_app_session(s: &StoredSession) -> AppSession {
     let signed_in = s
         .kind
         .as_ref()
         .map(|kind| !kind.trim().is_empty())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && !is_expired(s, now_unix_ms());
     let entitlements = if !signed_in {
         Vec::new()
     } else if s.kind.as_deref() == Some("dev") && s.entitlements.is_empty() {
@@ -201,48 +233,113 @@ pub fn dev_sign_in(app: AppHandle, payload: DevSignInPayload) -> Result<AppSessi
         signed_in_at_unix_ms: Some(now_unix_ms()),
         entitlements: dev_entitlements(),
         session_token: None,
+        api_base_url: None,
+        session_expires_at_unix_ms: None,
     };
     save_stored(&app, &stored)?;
     get_session(app)
 }
 
-#[tauri::command]
-pub fn remote_sign_in(app: AppHandle, payload: RemoteSignInPayload) -> Result<AppSession, String> {
-    let api_base = normalize_api_base(payload.api_base_url.trim());
+fn http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn clean_api_base(raw: &str) -> Result<String, String> {
+    let api_base = normalize_api_base(raw.trim());
     if api_base.is_empty() {
         return Err("Service URL is empty".into());
     }
     if !(api_base.starts_with("http://") || api_base.starts_with("https://")) {
         return Err("Service URL must start with http:// or https://".into());
     }
-    let email = payload.email.trim().to_lowercase();
+    Ok(api_base)
+}
+
+fn clean_email(raw: &str) -> Result<String, String> {
+    let email = raw.trim().to_lowercase();
     if email.is_empty() {
         return Err("Email is empty".into());
     }
+    Ok(email)
+}
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
-        .build()
-        .map_err(|e| e.to_string())?;
+/// Map a non-success auth response to the human-readable message from the contract.
+fn auth_error(status: u16, body: &serde_json::Value, verify: bool) -> String {
+    match status {
+        429 => {
+            let secs = body
+                .get("retryAfterSec")
+                .and_then(|v| v.as_f64())
+                .map(|n| n.ceil() as u64)
+                .unwrap_or(60);
+            format!("Please wait {secs} seconds before requesting another code.")
+        }
+        503 => "Email sign-in is not available on this server.".into(),
+        401 if verify => "That code is wrong or expired. Request a new one.".into(),
+        400 if !verify => "That email address is not valid.".into(),
+        _ => format!("Sign-in failed: HTTP {status}"),
+    }
+}
 
-    let url = format!("{api_base}/api/v1/auth/sign-in");
-    let response = client
-        .post(url)
-        .json(&serde_json::json!({
-            "schemaVersion": 1,
-            "email": email,
-            "displayName": payload.display_name,
-        }))
+fn post_auth(
+    api_base: &str,
+    path: &str,
+    body: serde_json::Value,
+    verify: bool,
+) -> Result<reqwest::blocking::Response, String> {
+    let response = http_client(HTTP_TIMEOUT_SECS)?
+        .post(format!("{api_base}/api/v1/auth/{path}"))
+        .json(&body)
         .send()
         .map_err(|e| e.to_string())?;
-
-    if !response.status().is_success() {
-        return Err(format!("Auth sign-in failed: HTTP {}", response.status()));
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
     }
+    let body = response.json::<serde_json::Value>().unwrap_or_default();
+    Err(auth_error(status.as_u16(), &body, verify))
+}
 
-    let remote = response
-        .json::<RemoteAuthSessionResponse>()
-        .map_err(|e| format!("Invalid auth response: {e}"))?;
+#[tauri::command]
+pub fn request_sign_in_code(payload: RequestCodePayload) -> Result<(), String> {
+    let api_base = clean_api_base(&payload.api_base_url)?;
+    let email = clean_email(&payload.email)?;
+    post_auth(
+        &api_base,
+        "start",
+        serde_json::json!({ "schemaVersion": 1, "email": email }),
+        false,
+    )
+    .map(|_| ())
+}
+
+#[tauri::command]
+pub fn verify_sign_in_code(
+    app: AppHandle,
+    payload: VerifyCodePayload,
+) -> Result<AppSession, String> {
+    let api_base = clean_api_base(&payload.api_base_url)?;
+    let email = clean_email(&payload.email)?;
+    let code = payload.code.trim();
+    if code.is_empty() {
+        return Err("Code is empty".into());
+    }
+    let remote = post_auth(
+        &api_base,
+        "verify",
+        serde_json::json!({
+            "schemaVersion": 1,
+            "email": email,
+            "code": code,
+            "displayName": payload.display_name,
+        }),
+        true,
+    )?
+    .json::<RemoteAuthSessionResponse>()
+    .map_err(|e| format!("Invalid auth response: {e}"))?;
     if remote.auth_kind.trim().is_empty() || remote.auth_kind == "dev" {
         return Err("Auth response did not return a non-dev auth provider".into());
     }
@@ -256,13 +353,34 @@ pub fn remote_sign_in(app: AppHandle, payload: RemoteSignInPayload) -> Result<Ap
         signed_in_at_unix_ms: Some(remote.signed_in_at_unix_ms),
         entitlements: remote.entitlements,
         session_token: Some(remote.session_token),
+        api_base_url: Some(api_base),
+        session_expires_at_unix_ms: Some(remote.session_expires_at_unix_ms),
     };
     save_stored(&app, &stored)?;
     get_session(app)
 }
 
 #[tauri::command]
+pub fn get_auth_token(app: AppHandle) -> Result<Option<String>, String> {
+    Ok(token_for(&load_stored(&app)?, now_unix_ms()))
+}
+
+#[tauri::command]
 pub fn sign_out(app: AppHandle) -> Result<AppSession, String> {
+    // Best-effort server-side revoke; local sign-out must succeed even when offline.
+    if let Ok(s) = load_stored(&app) {
+        if let (Some(token), Some(base)) = (s.session_token, s.api_base_url) {
+            if let Ok(client) = http_client(5) {
+                let _ = client
+                    .post(format!(
+                        "{}/api/v1/auth/sign-out",
+                        normalize_api_base(&base)
+                    ))
+                    .bearer_auth(token)
+                    .send();
+            }
+        }
+    }
     let path = session_path(&app)?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
@@ -285,6 +403,8 @@ mod tests {
             signed_in_at_unix_ms: Some(42),
             entitlements: dev_entitlements(),
             session_token: None,
+            api_base_url: None,
+            session_expires_at_unix_ms: None,
         };
         let v = serde_json::to_value(&s).unwrap();
         let back: StoredSession = serde_json::from_value(v).unwrap();
@@ -311,6 +431,8 @@ mod tests {
             signed_in_at_unix_ms: Some(1),
             entitlements: dev_entitlements(),
             session_token: None,
+            api_base_url: None,
+            session_expires_at_unix_ms: None,
         };
         let a = to_app_session(&s);
         assert!(a.signed_in);
@@ -329,6 +451,8 @@ mod tests {
             signed_in_at_unix_ms: Some(10),
             entitlements: vec!["remote:auth".into()],
             session_token: Some("sess_123".into()),
+            api_base_url: None,
+            session_expires_at_unix_ms: None,
         };
         let a = to_app_session(&s);
         assert!(a.signed_in);
@@ -336,5 +460,65 @@ mod tests {
         assert_eq!(a.account_id, Some("acct_123".into()));
         assert_eq!(a.email, Some("player@example.com".into()));
         assert_eq!(a.entitlements, vec!["remote:auth".to_string()]);
+    }
+
+    fn email_session(expires: Option<u64>) -> StoredSession {
+        StoredSession {
+            kind: Some("email".into()),
+            session_token: Some("sess_1".into()),
+            api_base_url: Some("https://x.test".into()),
+            session_expires_at_unix_ms: expires,
+            ..StoredSession::default()
+        }
+    }
+
+    #[test]
+    fn old_session_json_without_new_fields_loads() {
+        let s: StoredSession =
+            serde_json::from_str(r#"{"kind":"email","sessionToken":"t","email":"a@b.c"}"#).unwrap();
+        assert_eq!(s.api_base_url, None);
+        assert_eq!(s.session_expires_at_unix_ms, None);
+        assert!(to_app_session(&s).signed_in);
+    }
+
+    #[test]
+    fn expired_session_is_signed_out() {
+        assert!(!to_app_session(&email_session(Some(1))).signed_in);
+        assert!(to_app_session(&email_session(Some(u64::MAX))).signed_in);
+    }
+
+    #[test]
+    fn token_for_dev_email_and_expired() {
+        assert_eq!(
+            token_for(&email_session(Some(100)), 50),
+            Some("sess_1".into())
+        );
+        assert_eq!(token_for(&email_session(Some(100)), 100), None);
+        assert_eq!(token_for(&email_session(None), 50), Some("sess_1".into()));
+        let dev = StoredSession {
+            kind: Some("dev".into()),
+            session_token: Some("x".into()),
+            ..StoredSession::default()
+        };
+        assert_eq!(token_for(&dev, 0), None);
+        assert_eq!(token_for(&StoredSession::default(), 0), None);
+    }
+
+    #[test]
+    fn auth_error_messages() {
+        let v = serde_json::json!({ "retryAfterSec": 42 });
+        assert_eq!(
+            auth_error(429, &v, false),
+            "Please wait 42 seconds before requesting another code."
+        );
+        assert_eq!(
+            auth_error(401, &v, true),
+            "That code is wrong or expired. Request a new one."
+        );
+        assert_eq!(
+            auth_error(503, &v, false),
+            "Email sign-in is not available on this server."
+        );
+        assert_eq!(auth_error(500, &v, false), "Sign-in failed: HTTP 500");
     }
 }

@@ -14,7 +14,7 @@ export type AppInfo = {
   displayName: string;
 };
 
-/** From `get_session` / `remote_sign_in` / `sign_out` — local persistence for either preview or real auth. */
+/** From `get_session` / `verify_sign_in_code` / `sign_out` — local persistence for either preview or real auth. */
 export type AppSession = {
   schemaVersion: number;
   signedIn: boolean;

@@ -239,6 +239,7 @@ describe("remote profile seed", () => {
 
     expect(fetchSpy).toHaveBeenCalledWith(
       "http://127.0.0.1:8787/api/v1/profile?accountId=acct_123&email=player%40example.com",
+      expect.anything(),
     );
   });
 

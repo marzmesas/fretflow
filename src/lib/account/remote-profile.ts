@@ -1,4 +1,5 @@
 import type { FrontendUserProfile } from "./profile";
+import { authHeaders } from "$lib/account/auth-token";
 
 export type RemoteUserProfileV1 = {
   schemaVersion: 1;
@@ -117,7 +118,9 @@ export async function loadRemoteUserProfile(
   const identity = normalizeAccountIdentity(options.accountId, options.email);
   const fetchImpl = options.fetchImpl ?? fetch;
   const params = new URLSearchParams(identity);
-  const response = await fetchImpl(`${apiBaseUrl}/api/v1/profile?${params.toString()}`);
+  const response = await fetchImpl(`${apiBaseUrl}/api/v1/profile?${params.toString()}`, {
+    headers: await authHeaders(),
+  });
   if (!response.ok) {
     throw new Error(`profile fetch failed: ${response.status}`);
   }
@@ -166,6 +169,7 @@ export async function saveRemoteUserProfile(
     method: "PUT",
     headers: {
       "content-type": "application/json",
+      ...(await authHeaders()),
     },
     body: JSON.stringify({
       ...identity,

@@ -8,6 +8,7 @@ import {
   type LearningPathId,
   type LearningPathProgress,
 } from "../catalog/learning-paths";
+import { authHeaders } from "$lib/account/auth-token";
 
 export type RemoteLearningPathProgressSummaryV1 = {
   pathId: LearningPathId;
@@ -195,7 +196,9 @@ export async function loadRemoteProgressState(
   const identity = normalizeIdentity(options);
   const fetchImpl = options.fetchImpl ?? fetch;
   const params = new URLSearchParams(identity);
-  const response = await fetchImpl(`${apiBaseUrl}/api/v1/progress-state?${params.toString()}`);
+  const response = await fetchImpl(`${apiBaseUrl}/api/v1/progress-state?${params.toString()}`, {
+    headers: await authHeaders(),
+  });
   if (!response.ok) {
     throw new Error(`remote progress fetch failed: ${response.status}`);
   }
@@ -216,6 +219,7 @@ export async function saveRemoteProgressState(
     method: "PUT",
     headers: {
       "content-type": "application/json",
+      ...(await authHeaders()),
     },
     body: JSON.stringify({
       ...identity,

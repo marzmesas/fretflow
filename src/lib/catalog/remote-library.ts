@@ -9,6 +9,7 @@ import {
   replaceFavoriteTrackIds,
 } from "./favorites";
 import { filterCloudEligibleRemoteLibraryState } from "./remote-library-cloud-eligibility";
+import { authHeaders } from "$lib/account/auth-token";
 
 export type RemoteLibraryStateV1 = {
   schemaVersion: 1;
@@ -121,7 +122,9 @@ export async function loadRemoteLibraryState(
   const identity = normalizeRemoteLibraryIdentity(options);
   const fetchImpl = options.fetchImpl ?? fetch;
   const params = new URLSearchParams(identity);
-  const response = await fetchImpl(`${apiBaseUrl}/api/v1/library-state?${params.toString()}`);
+  const response = await fetchImpl(`${apiBaseUrl}/api/v1/library-state?${params.toString()}`, {
+    headers: await authHeaders(),
+  });
   if (!response.ok) {
     throw new Error(`remote library fetch failed: ${response.status}`);
   }
@@ -142,6 +145,7 @@ export async function saveRemoteLibraryState(
     method: "PUT",
     headers: {
       "content-type": "application/json",
+      ...(await authHeaders()),
     },
     body: JSON.stringify({
       ...identity,

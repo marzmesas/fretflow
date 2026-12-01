@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { refreshAuthToken } from "$lib/account/auth-token";
   import {
     loadLocalFrontendUserProfile,
     type FrontendUserProfile,
@@ -88,6 +89,8 @@
   let profile = $state<FrontendUserProfile | null>(null);
   let displayName = $state("");
   let authEmail = $state("");
+  let codeSent = $state(false);
+  let signInCode = $state("");
   let subscriptionApiBase = $state("");
   let catalogSourcePreference = $state<CatalogSourcePreference>("system");
   let busy = $state(false);
@@ -168,6 +171,7 @@
       return;
     }
     try {
+      await refreshAuthToken();
       session = await invoke<AppSession>("get_session");
       error = null;
       refreshProfile(session, subscription);
@@ -204,20 +208,43 @@
     }
   }
 
-  async function remoteSignIn() {
+  async function requestCode() {
     if (!isTauri()) return;
     busy = true;
     error = null;
     try {
-      session = await invoke<AppSession>("remote_sign_in", {
+      await invoke("request_sign_in_code", {
+        payload: { apiBaseUrl: subscriptionApiBase.trim(), email: authEmail.trim() },
+      });
+      codeSent = true;
+      signInCode = "";
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function verifyCode() {
+    if (!isTauri()) return;
+    busy = true;
+    error = null;
+    try {
+      session = await invoke<AppSession>("verify_sign_in_code", {
         payload: {
           apiBaseUrl: subscriptionApiBase.trim(),
           email: authEmail.trim(),
+          code: signInCode.trim(),
           displayName: displayName.trim() || null,
         },
       });
+      codeSent = false;
+      signInCode = "";
+      await refreshAuthToken();
       refreshProfile(session, subscription);
       void refreshRemoteProfile();
+      void refreshRemoteLibrary();
+      void refreshRemoteProgress();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -231,6 +258,7 @@
     error = null;
     try {
       session = await invoke<AppSession>("sign_out");
+      await refreshAuthToken();
       displayName = "";
       authEmail = "";
       refreshProfile(session, subscription);
@@ -935,34 +963,68 @@
             <p class="muted account-footnote">
               This uses the same service URL configured below and creates a non-dev account session so profile, catalog, and billing rollout decisions can follow a real identity.
             </p>
-            <label class="account-field">
-              <span class="muted">Email</span>
-              <input
-                type="email"
-                bind:value={authEmail}
-                placeholder="you@example.com"
+            {#if !codeSent}
+              <label class="account-field">
+                <span class="muted">Email</span>
+                <input
+                  type="email"
+                  bind:value={authEmail}
+                  placeholder="you@example.com"
+                  disabled={busy}
+                  class="account-input"
+                />
+              </label>
+              <label class="account-field">
+                <span class="muted">Display name (optional)</span>
+                <input
+                  type="text"
+                  bind:value={displayName}
+                  placeholder="e.g. Mario"
+                  disabled={busy}
+                  class="account-input"
+                />
+              </label>
+              <button
+                type="button"
+                class="btn btn-primary"
+                onclick={requestCode}
+                disabled={busy || subscriptionApiBase.trim() === "" || authEmail.trim() === ""}
+              >
+                {busy ? "Sending…" : "Send code"}
+              </button>
+            {:else}
+              <p class="muted account-footnote">We sent a 6-digit code to {authEmail.trim()}.</p>
+              <label class="account-field">
+                <span class="muted">6-digit code</span>
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  autocomplete="one-time-code"
+                  maxlength="6"
+                  bind:value={signInCode}
+                  placeholder="123456"
+                  disabled={busy}
+                  class="account-input"
+                />
+              </label>
+              <button
+                type="button"
+                class="btn btn-primary"
+                onclick={verifyCode}
+                disabled={busy || !/^\d{6}$/.test(signInCode.trim())}
+              >
+                {busy ? "Signing in…" : "Sign in"}
+              </button>
+              <button type="button" class="btn" onclick={requestCode} disabled={busy}>Resend code</button>
+              <button
+                type="button"
+                class="btn"
+                onclick={() => { codeSent = false; signInCode = ""; error = null; }}
                 disabled={busy}
-                class="account-input"
-              />
-            </label>
-            <label class="account-field">
-              <span class="muted">Display name (optional)</span>
-              <input
-                type="text"
-                bind:value={displayName}
-                placeholder="e.g. Mario"
-                disabled={busy}
-                class="account-input"
-              />
-            </label>
-            <button
-              type="button"
-              class="btn btn-primary"
-              onclick={remoteSignIn}
-              disabled={busy || subscriptionApiBase.trim() === "" || authEmail.trim() === ""}
-            >
-              {busy ? "Connecting…" : "Sign in with email"}
-            </button>
+              >
+                Use a different email
+              </button>
+            {/if}
             {#if subscriptionApiBase.trim() === ""}
               <p class="muted account-footnote">Set a service URL below before signing in.</p>
             {/if}

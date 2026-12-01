@@ -12,7 +12,8 @@ npm run dev
 ```
 
 - Health: `GET http://127.0.0.1:8787/health`
-- Email sign-in scaffold: `POST /api/v1/auth/sign-in`
+- Email sign-in (one-time code): `POST /api/v1/auth/start` (emails a 6-digit code), `POST /api/v1/auth/verify` (returns `sessionToken`, 30-day TTL), `POST /api/v1/auth/sign-out` (revokes it). Without `RESEND_API_KEY` + `AUTH_EMAIL_FROM`, `/start` returns 503 unless `AUTH_DEV_LOG_CODES=true` (local dev: the code is printed to the console; ignored under `NODE_ENV=production`). Wrong codes are capped at 5 per code and 10 per email per hour.
+- Profile, library-state, progress-state and billing session routes require `Authorization: Bearer <sessionToken>`; the authenticated account overrides any `accountId`/`email` the client sends.
 - Catalog seed: `GET /api/v1/catalog`
 - Profile seed: `GET /api/v1/profile`
 - Profile seed preview: `POST /api/v1/profile/seed-preview`

@@ -108,6 +108,7 @@ describe("remote progress state", () => {
     expect(state.sessionHistory).toHaveLength(2);
     expect(fetchImpl).toHaveBeenCalledWith(
       "http://127.0.0.1:8787/api/v1/progress-state?accountId=acct_123&email=player%40example.com",
+      expect.anything(),
     );
   });
 

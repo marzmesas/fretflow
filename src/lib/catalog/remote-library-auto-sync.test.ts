@@ -54,6 +54,7 @@ describe("remote library auto sync", () => {
     expect(fetchImpl).toHaveBeenNthCalledWith(
       1,
       "http://127.0.0.1:8787/api/v1/library-state?accountId=acct_123&email=player%40example.com",
+      expect.anything(),
     );
   });
 

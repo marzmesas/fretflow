@@ -116,6 +116,7 @@ describe("remote library state", () => {
     expect(state.favorites).toEqual(["track-a"]);
     expect(fetchImpl).toHaveBeenCalledWith(
       "http://127.0.0.1:8787/api/v1/library-state?accountId=acct_123&email=player%40example.com",
+      expect.anything(),
     );
   });
 
