@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 export type StoredLibraryCollection = {
@@ -35,15 +36,201 @@ type StoredAccountSnapshot = {
   sessions?: StoredSession[];
 };
 
-const STORE_SCHEMA_VERSION = 1;
-const STORE_FILE = path.resolve(
-  process.env.FRETFLOW_DATA_DIR ||
-    path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".data"),
-  "accounts.json",
-);
+export type StoredSignInCode = {
+  codeHash: Buffer;
+  expiresAt: number;
+  attempts: number;
+  issuedAt: number;
+};
 
-let accountCache: Map<string, StoredAccountRecord> | null = null;
-let sessionCache: Map<string, StoredSession> | null = null;
+export type StoredSignInFailure = { count: number; windowStart: number };
+
+const LEGACY_SCHEMA_VERSION = 1;
+
+// Each entry upgrades the schema by one version (tracked in PRAGMA user_version). Append only.
+const MIGRATIONS = [
+  `CREATE TABLE accounts (
+    account_id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    display_name TEXT,
+    entitlements TEXT NOT NULL,
+    last_signed_in_at_unix_ms INTEGER NOT NULL,
+    stripe_customer_id TEXT,
+    remote_profile TEXT,
+    library_revision INTEGER NOT NULL DEFAULT 0,
+    favorite_track_ids TEXT NOT NULL DEFAULT '[]',
+    collections TEXT NOT NULL DEFAULT '[]',
+    remote_progress TEXT
+  );
+  CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE CASCADE,
+    expires_at_unix_ms INTEGER NOT NULL
+  );
+  CREATE INDEX sessions_expires_at ON sessions(expires_at_unix_ms);
+  CREATE TABLE sign_in_codes (
+    email TEXT PRIMARY KEY,
+    code_hash BLOB NOT NULL,
+    expires_at_unix_ms INTEGER NOT NULL,
+    attempts INTEGER NOT NULL,
+    issued_at_unix_ms INTEGER NOT NULL
+  );
+  CREATE TABLE sign_in_failures (
+    email TEXT PRIMARY KEY,
+    count INTEGER NOT NULL,
+    window_start_unix_ms INTEGER NOT NULL
+  );`,
+];
+
+// ponytail: single process per DB file. Callers' read-modify-write (e.g. library revision checks) is
+// safe only because DatabaseSync is synchronous and Node is single-threaded; multiple processes
+// sharing the file would need those revision checks inside `BEGIN IMMEDIATE`.
+let db: DatabaseSync | null = null;
+
+function dataDir(): string {
+  return path.resolve(
+    process.env.FRETFLOW_DATA_DIR ||
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".data"),
+  );
+}
+
+function inTransaction<T>(conn: DatabaseSync, fn: () => T): T {
+  conn.exec("BEGIN IMMEDIATE");
+  try {
+    const result = fn();
+    conn.exec("COMMIT");
+    return result;
+  } catch (error) {
+    conn.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+function migrate(conn: DatabaseSync): void {
+  const version = Number((conn.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
+  if (version >= MIGRATIONS.length) return;
+  inTransaction(conn, () => {
+    for (const sql of MIGRATIONS.slice(version)) conn.exec(sql);
+    conn.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+  });
+}
+
+/** One-time import of the legacy accounts.json. Throws (leaving the file untouched) on any failure. */
+function importLegacyJson(conn: DatabaseSync, dir: string): void {
+  const file = path.join(dir, "accounts.json");
+  if (!fs.existsSync(file)) return;
+  const hasAccounts = conn.prepare("SELECT 1 FROM accounts LIMIT 1").get() != null;
+  if (hasAccounts) return;
+  let parsed: Partial<StoredAccountSnapshot>;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<StoredAccountSnapshot>;
+  } catch (error) {
+    throw new Error(
+      `[fretflow-server] cannot import ${file}: ${error instanceof Error ? error.message : error}. ` +
+        "Fix or move the file aside, then restart.",
+    );
+  }
+  if (parsed.schemaVersion !== LEGACY_SCHEMA_VERSION || !Array.isArray(parsed.accounts)) {
+    throw new Error(
+      `[fretflow-server] cannot import ${file}: unexpected format. Fix or move the file aside, then restart.`,
+    );
+  }
+  // Same as the old Map-backed loader: the last record per accountId wins.
+  const accounts = [...new Map(parsed.accounts.filter(isStoredAccountRecord).map((a) => [a.accountId, a])).values()];
+  const accountIds = new Set(accounts.map((a) => a.accountId));
+  const now = Date.now();
+  // Sessions for accounts that were not imported could never resolve, so they are dropped.
+  const sessions = (parsed.sessions ?? [])
+    .filter(isStoredSession)
+    .filter((s) => s.expiresAtUnixMs > now && accountIds.has(s.accountId));
+  inTransaction(conn, () => {
+    const insertAccount = conn.prepare(
+      `INSERT INTO accounts (account_id, email, display_name, entitlements, last_signed_in_at_unix_ms,
+         stripe_customer_id, remote_profile, library_revision, favorite_track_ids, collections, remote_progress)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const a of accounts) {
+      insertAccount.run(
+        a.accountId,
+        a.email,
+        a.displayName,
+        JSON.stringify(a.entitlements),
+        a.lastSignedInAtUnixMs,
+        a.stripeCustomerId,
+        a.remoteProfile == null ? null : JSON.stringify(a.remoteProfile),
+        a.libraryRevision ?? 0,
+        JSON.stringify(a.favoriteTrackIds ?? []),
+        JSON.stringify(a.collections ?? []),
+        a.remoteProgress == null ? null : JSON.stringify(a.remoteProgress),
+      );
+    }
+    const insertSession = conn.prepare(
+      "INSERT OR REPLACE INTO sessions (token_hash, account_id, expires_at_unix_ms) VALUES (?, ?, ?)",
+    );
+    for (const s of sessions) insertSession.run(s.tokenHash, s.accountId, s.expiresAtUnixMs);
+  });
+  fs.renameSync(file, `${file}.migrated-${now}`);
+  console.info(
+    `[fretflow-server] imported ${accounts.length} accounts and ${sessions.length} sessions from accounts.json ` +
+      `(skipped ${parsed.accounts.length - accounts.length} invalid accounts)`,
+  );
+}
+
+/** Opens (once) the SQLite store, applying migrations and the legacy JSON import. */
+export function openAccountStore(): DatabaseSync {
+  if (db != null) return db;
+  const dir = dataDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const conn = new DatabaseSync(path.join(dir, "fretflow.db"));
+  try {
+    conn.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+    migrate(conn);
+    importLegacyJson(conn, dir);
+  } catch (error) {
+    conn.close();
+    throw error;
+  }
+  db = conn;
+  return db;
+}
+
+type AccountRow = {
+  account_id: string;
+  email: string;
+  display_name: string | null;
+  entitlements: string;
+  last_signed_in_at_unix_ms: number;
+  stripe_customer_id: string | null;
+  remote_profile: string | null;
+  library_revision: number;
+  favorite_track_ids: string;
+  collections: string;
+  remote_progress: string | null;
+};
+
+function rowToAccount(row: AccountRow): StoredAccountRecord {
+  return {
+    accountId: row.account_id,
+    email: row.email,
+    displayName: row.display_name,
+    entitlements: JSON.parse(row.entitlements) as string[],
+    lastSignedInAtUnixMs: row.last_signed_in_at_unix_ms,
+    stripeCustomerId: row.stripe_customer_id,
+    remoteProfile: row.remote_profile == null ? null : (JSON.parse(row.remote_profile) as Record<string, unknown>),
+    libraryRevision: row.library_revision,
+    favoriteTrackIds: JSON.parse(row.favorite_track_ids) as string[],
+    collections: JSON.parse(row.collections) as StoredLibraryCollection[],
+    remoteProgress: row.remote_progress == null ? null : (JSON.parse(row.remote_progress) as Record<string, unknown>),
+  };
+}
+
+/** Runs an UPDATE on one account and returns the updated record, or null if the account is unknown. */
+function updateAccount(accountId: string, setSql: string, ...values: SQLInputValue[]): StoredAccountRecord | null {
+  const { changes } = openAccountStore()
+    .prepare(`UPDATE accounts SET ${setSql} WHERE account_id = ?`)
+    .run(...values, accountId);
+  return Number(changes) === 0 ? null : getStoredAccount(accountId);
+}
 
 function normalizeString(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
@@ -62,23 +249,6 @@ function isStoredLibraryCollection(value: unknown): value is StoredLibraryCollec
   );
 }
 
-function readSnapshotFile(): Partial<StoredAccountSnapshot> | null {
-  if (!fs.existsSync(STORE_FILE)) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(STORE_FILE, "utf8")) as Partial<StoredAccountSnapshot>;
-    return parsed.schemaVersion === STORE_SCHEMA_VERSION && Array.isArray(parsed.accounts)
-      ? parsed
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function readAccountSnapshot(): Map<string, StoredAccountRecord> {
-  const records = (readSnapshotFile()?.accounts ?? []).filter(isStoredAccountRecord);
-  return new Map(records.map((record) => [record.accountId, record]));
-}
-
 function isStoredSession(value: unknown): value is StoredSession {
   const s = value as Partial<StoredSession> | null;
   return (
@@ -87,13 +257,6 @@ function isStoredSession(value: unknown): value is StoredSession {
     typeof s.accountId === "string" &&
     typeof s.expiresAtUnixMs === "number"
   );
-}
-
-function getSessionCache(): Map<string, StoredSession> {
-  sessionCache ??= new Map(
-    (readSnapshotFile()?.sessions ?? []).filter(isStoredSession).map((s) => [s.tokenHash, s]),
-  );
-  return sessionCache;
 }
 
 function isStoredAccountRecord(value: unknown): value is StoredAccountRecord {
@@ -122,24 +285,6 @@ function isStoredAccountRecord(value: unknown): value is StoredAccountRecord {
   );
 }
 
-function getAccountCache(): Map<string, StoredAccountRecord> {
-  accountCache ??= readAccountSnapshot();
-  return accountCache;
-}
-
-function persistAccountCache(cache: Map<string, StoredAccountRecord>): void {
-  fs.mkdirSync(path.dirname(STORE_FILE), { recursive: true });
-  const now = Date.now();
-  const sessions = getSessionCache();
-  for (const [hash, s] of sessions) if (s.expiresAtUnixMs <= now) sessions.delete(hash);
-  const snapshot: StoredAccountSnapshot = {
-    schemaVersion: STORE_SCHEMA_VERSION,
-    accounts: [...cache.values()],
-    sessions: [...sessions.values()],
-  };
-  fs.writeFileSync(STORE_FILE, JSON.stringify(snapshot, null, 2));
-}
-
 export function recordSignedInAccount(input: {
   accountId: string;
   email: string;
@@ -147,29 +292,30 @@ export function recordSignedInAccount(input: {
   entitlements: string[];
   signedInAtUnixMs: number;
 }): StoredAccountRecord {
-  const cache = getAccountCache();
-  const existing = cache.get(input.accountId);
-  const record: StoredAccountRecord = {
-    accountId: input.accountId,
-    email: input.email,
-    // Signing in without a name (e.g. on a new device) keeps the saved one.
-    displayName: normalizeString(input.displayName) ?? existing?.displayName ?? null,
-    entitlements: [...input.entitlements],
-    lastSignedInAtUnixMs: input.signedInAtUnixMs,
-    stripeCustomerId: existing?.stripeCustomerId ?? null,
-    remoteProfile: existing?.remoteProfile ?? null,
-    libraryRevision: existing?.libraryRevision ?? 0,
-    favoriteTrackIds: existing?.favoriteTrackIds ?? [],
-    collections: existing?.collections ?? [],
-    remoteProgress: existing?.remoteProgress ?? null,
-  };
-  cache.set(record.accountId, record);
-  persistAccountCache(cache);
-  return record;
+  openAccountStore()
+    .prepare(
+      // Signing in without a name (e.g. on a new device) keeps the saved one.
+      `INSERT INTO accounts (account_id, email, display_name, entitlements, last_signed_in_at_unix_ms)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(account_id) DO UPDATE SET
+         email = excluded.email,
+         display_name = COALESCE(excluded.display_name, accounts.display_name),
+         entitlements = excluded.entitlements,
+         last_signed_in_at_unix_ms = excluded.last_signed_in_at_unix_ms`,
+    )
+    .run(
+      input.accountId,
+      input.email,
+      normalizeString(input.displayName),
+      JSON.stringify(input.entitlements),
+      input.signedInAtUnixMs,
+    );
+  return getStoredAccount(input.accountId)!;
 }
 
 export function getStoredAccount(accountId: string): StoredAccountRecord | null {
-  return getAccountCache().get(accountId) ?? null;
+  const row = openAccountStore().prepare("SELECT * FROM accounts WHERE account_id = ?").get(accountId);
+  return row == null ? null : rowToAccount(row as AccountRow);
 }
 
 export function assignStripeCustomerId(
@@ -178,16 +324,7 @@ export function assignStripeCustomerId(
 ): StoredAccountRecord | null {
   const normalizedCustomerId = normalizeString(stripeCustomerId);
   if (normalizedCustomerId == null) return null;
-  const cache = getAccountCache();
-  const existing = cache.get(accountId);
-  if (existing == null) return null;
-  const updated: StoredAccountRecord = {
-    ...existing,
-    stripeCustomerId: normalizedCustomerId,
-  };
-  cache.set(accountId, updated);
-  persistAccountCache(cache);
-  return updated;
+  return updateAccount(accountId, "stripe_customer_id = ?", normalizedCustomerId);
 }
 
 export function getStoredRemoteProfile(accountId: string): Record<string, unknown> | null {
@@ -198,20 +335,11 @@ export function saveStoredRemoteProfile(
   accountId: string,
   remoteProfile: Record<string, unknown>,
 ): StoredAccountRecord | null {
-  const cache = getAccountCache();
-  const existing = cache.get(accountId);
-  if (existing == null) return null;
-  const updated: StoredAccountRecord = {
-    ...existing,
-    remoteProfile: { ...remoteProfile },
-  };
-  cache.set(accountId, updated);
-  persistAccountCache(cache);
-  return updated;
+  return updateAccount(accountId, "remote_profile = ?", JSON.stringify(remoteProfile));
 }
 
 export function getStoredFavoriteTrackIds(accountId: string): string[] {
-  return [...(getStoredAccount(accountId)?.favoriteTrackIds ?? [])];
+  return getStoredAccount(accountId)?.favoriteTrackIds ?? [];
 }
 
 export function getStoredLibraryRevision(accountId: string): number {
@@ -222,39 +350,18 @@ export function saveStoredFavoriteTrackIds(
   accountId: string,
   favoriteTrackIds: string[],
 ): StoredAccountRecord | null {
-  const cache = getAccountCache();
-  const existing = cache.get(accountId);
-  if (existing == null) return null;
-  const updated: StoredAccountRecord = {
-    ...existing,
-    favoriteTrackIds: [...favoriteTrackIds],
-  };
-  cache.set(accountId, updated);
-  persistAccountCache(cache);
-  return updated;
+  return updateAccount(accountId, "favorite_track_ids = ?", JSON.stringify(favoriteTrackIds));
 }
 
 export function getStoredCollections(accountId: string): StoredLibraryCollection[] {
-  return [...(getStoredAccount(accountId)?.collections ?? [])];
+  return getStoredAccount(accountId)?.collections ?? [];
 }
 
 export function saveStoredCollections(
   accountId: string,
   collections: StoredLibraryCollection[],
 ): StoredAccountRecord | null {
-  const cache = getAccountCache();
-  const existing = cache.get(accountId);
-  if (existing == null) return null;
-  const updated: StoredAccountRecord = {
-    ...existing,
-    collections: collections.map((collection) => ({
-      ...collection,
-      trackIds: [...collection.trackIds],
-    })),
-  };
-  cache.set(accountId, updated);
-  persistAccountCache(cache);
-  return updated;
+  return updateAccount(accountId, "collections = ?", JSON.stringify(collections));
 }
 
 export function saveStoredLibraryState(
@@ -265,21 +372,13 @@ export function saveStoredLibraryState(
     collections: StoredLibraryCollection[];
   },
 ): StoredAccountRecord | null {
-  const cache = getAccountCache();
-  const existing = cache.get(accountId);
-  if (existing == null) return null;
-  const updated: StoredAccountRecord = {
-    ...existing,
-    libraryRevision: input.revision,
-    favoriteTrackIds: [...input.favoriteTrackIds],
-    collections: input.collections.map((collection) => ({
-      ...collection,
-      trackIds: [...collection.trackIds],
-    })),
-  };
-  cache.set(accountId, updated);
-  persistAccountCache(cache);
-  return updated;
+  return updateAccount(
+    accountId,
+    "library_revision = ?, favorite_track_ids = ?, collections = ?",
+    input.revision,
+    JSON.stringify(input.favoriteTrackIds),
+    JSON.stringify(input.collections),
+  );
 }
 
 export function getStoredRemoteProgress(accountId: string): Record<string, unknown> | null {
@@ -290,29 +389,73 @@ export function saveStoredRemoteProgress(
   accountId: string,
   remoteProgress: Record<string, unknown>,
 ): StoredAccountRecord | null {
-  const cache = getAccountCache();
-  const existing = cache.get(accountId);
-  if (existing == null) return null;
-  const updated: StoredAccountRecord = {
-    ...existing,
-    remoteProgress: { ...remoteProgress },
-  };
-  cache.set(accountId, updated);
-  persistAccountCache(cache);
-  return updated;
+  return updateAccount(accountId, "remote_progress = ?", JSON.stringify(remoteProgress));
 }
 
 export function saveSession(session: StoredSession): void {
-  getSessionCache().set(session.tokenHash, session);
-  persistAccountCache(getAccountCache());
+  const conn = openAccountStore();
+  conn.prepare("DELETE FROM sessions WHERE expires_at_unix_ms <= ?").run(Date.now());
+  conn
+    .prepare("INSERT OR REPLACE INTO sessions (token_hash, account_id, expires_at_unix_ms) VALUES (?, ?, ?)")
+    .run(session.tokenHash, session.accountId, session.expiresAtUnixMs);
 }
 
 export function deleteSession(tokenHash: string): void {
-  if (getSessionCache().delete(tokenHash)) persistAccountCache(getAccountCache());
+  openAccountStore().prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
 }
 
 /** Returns the live session, or null if unknown or expired. */
 export function findSession(tokenHash: string): StoredSession | null {
-  const s = getSessionCache().get(tokenHash);
-  return s != null && s.expiresAtUnixMs > Date.now() ? s : null;
+  const row = openAccountStore()
+    .prepare("SELECT account_id, expires_at_unix_ms FROM sessions WHERE token_hash = ? AND expires_at_unix_ms > ?")
+    .get(tokenHash, Date.now()) as { account_id: string; expires_at_unix_ms: number } | undefined;
+  return row == null ? null : { tokenHash, accountId: row.account_id, expiresAtUnixMs: row.expires_at_unix_ms };
+}
+
+export function getSignInCode(email: string): StoredSignInCode | null {
+  const row = openAccountStore()
+    .prepare("SELECT code_hash, expires_at_unix_ms, attempts, issued_at_unix_ms FROM sign_in_codes WHERE email = ?")
+    .get(email) as
+    | { code_hash: Uint8Array; expires_at_unix_ms: number; attempts: number; issued_at_unix_ms: number }
+    | undefined;
+  return row == null
+    ? null
+    : {
+        codeHash: Buffer.from(row.code_hash),
+        expiresAt: row.expires_at_unix_ms,
+        attempts: row.attempts,
+        issuedAt: row.issued_at_unix_ms,
+      };
+}
+
+export function putSignInCode(email: string, code: StoredSignInCode): void {
+  const conn = openAccountStore();
+  conn.prepare("DELETE FROM sign_in_codes WHERE expires_at_unix_ms <= ?").run(Date.now());
+  conn
+    .prepare(
+      `INSERT OR REPLACE INTO sign_in_codes (email, code_hash, expires_at_unix_ms, attempts, issued_at_unix_ms)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .run(email, code.codeHash, code.expiresAt, code.attempts, code.issuedAt);
+}
+
+export function deleteSignInCode(email: string): void {
+  openAccountStore().prepare("DELETE FROM sign_in_codes WHERE email = ?").run(email);
+}
+
+export function getSignInFailure(email: string): StoredSignInFailure | null {
+  const row = openAccountStore()
+    .prepare("SELECT count, window_start_unix_ms FROM sign_in_failures WHERE email = ?")
+    .get(email) as { count: number; window_start_unix_ms: number } | undefined;
+  return row == null ? null : { count: row.count, windowStart: row.window_start_unix_ms };
+}
+
+export function recordSignInFailure(email: string, failure: StoredSignInFailure): void {
+  openAccountStore()
+    .prepare("INSERT OR REPLACE INTO sign_in_failures (email, count, window_start_unix_ms) VALUES (?, ?, ?)")
+    .run(email, failure.count, failure.windowStart);
+}
+
+export function clearSignInFailure(email: string): void {
+  openAccountStore().prepare("DELETE FROM sign_in_failures WHERE email = ?").run(email);
 }

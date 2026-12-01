@@ -6,6 +6,7 @@ import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { fileURLToPath } from "node:url";
 import Stripe from "stripe";
+import { openAccountStore } from "./account-store.js";
 import { isAnalyticsBatchV1 } from "./analytics.js";
 import { resolveSession, revokeSession, startEmailSignIn, verifyEmailSignIn } from "./auth.js";
 import {
@@ -268,6 +269,8 @@ app.post(
 );
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  // Open the store (and run any accounts.json import) before listening, so a failed import stops startup.
+  openAccountStore();
   app.listen(PORT, () => {
     console.info(`[fretflow-server] listening on http://127.0.0.1:${PORT}`);
   });

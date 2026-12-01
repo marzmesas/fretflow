@@ -5,9 +5,15 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import {
+  clearSignInFailure,
   deleteSession,
+  deleteSignInCode,
   findSession,
+  getSignInCode,
+  getSignInFailure,
   getStoredAccount as getStoredAccountById,
+  putSignInCode,
+  recordSignInFailure,
   recordSignedInAccount,
   saveSession,
   type StoredAccountRecord,
@@ -40,15 +46,10 @@ const FAILURE_WINDOW_MS = 60 * 60_000;
 const SESSION_TTL_MS = 30 * 86_400_000;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-type PendingCode = { codeHash: Buffer; expiresAt: number; attempts: number; issuedAt: number };
-// ponytail: in-memory, single process; a restart just means requesting a new code.
-const pendingCodes = new Map<string, PendingCode>();
-const failures = new Map<string, { count: number; windowStart: number }>();
-
 function failureCount(email: string, now: number): number {
-  const f = failures.get(email);
+  const f = getSignInFailure(email);
   if (f == null || now - f.windowStart >= FAILURE_WINDOW_MS) {
-    failures.delete(email);
+    if (f != null) clearSignInFailure(email);
     return 0;
   }
   return f.count;
@@ -56,7 +57,7 @@ function failureCount(email: string, now: number): number {
 
 function recordFailure(email: string, now: number): void {
   const count = failureCount(email, now);
-  failures.set(email, { count: count + 1, windowStart: failures.get(email)?.windowStart ?? now });
+  recordSignInFailure(email, { count: count + 1, windowStart: getSignInFailure(email)?.windowStart ?? now });
 }
 
 const sha256 = (v: string) => createHash("sha256").update(v).digest();
@@ -109,10 +110,10 @@ export async function startEmailSignIn(rawEmail: unknown): Promise<StartResult> 
   if (email == null) return { status: "invalid_email" };
   const now = Date.now();
   if (failureCount(email, now) >= MAX_FAILURES_PER_HOUR) {
-    const windowStart = failures.get(email)?.windowStart ?? now;
+    const windowStart = getSignInFailure(email)?.windowStart ?? now;
     return { status: "rate_limited", retryAfterSec: Math.ceil((windowStart + FAILURE_WINDOW_MS - now) / 1000) };
   }
-  const prior = pendingCodes.get(email);
+  const prior = getSignInCode(email);
   if (prior != null && now - prior.issuedAt < START_COOLDOWN_MS) {
     return {
       status: "rate_limited",
@@ -121,9 +122,9 @@ export async function startEmailSignIn(rawEmail: unknown): Promise<StartResult> 
   }
   const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
   // Reserve the slot before the await so concurrent starts hit the cooldown.
-  pendingCodes.set(email, { codeHash: sha256(code), expiresAt: now + CODE_TTL_MS, attempts: 0, issuedAt: now });
+  putSignInCode(email, { codeHash: sha256(code), expiresAt: now + CODE_TTL_MS, attempts: 0, issuedAt: now });
   if (!(await deliverCode(email, code))) {
-    pendingCodes.delete(email);
+    deleteSignInCode(email);
     return { status: "unavailable" };
   }
   return { status: "sent", expiresInSec: CODE_TTL_MS / 1000 };
@@ -134,22 +135,23 @@ export function verifyEmailSignIn(payload: unknown): AuthSignInResponse | null {
   const req = payload as { email?: unknown; code?: unknown; displayName?: unknown };
   const email = normalizedEmail(req.email);
   if (email == null || typeof req.code !== "string") return null;
-  const pending = pendingCodes.get(email);
+  const pending = getSignInCode(email);
   if (pending == null) return null;
   if (failureCount(email, Date.now()) >= MAX_FAILURES_PER_HOUR) {
-    pendingCodes.delete(email);
+    deleteSignInCode(email);
     return null;
   }
   if (pending.expiresAt <= Date.now()) {
-    pendingCodes.delete(email);
+    deleteSignInCode(email);
     return null;
   }
   if (!timingSafeEqual(sha256(req.code.trim()), pending.codeHash)) {
     recordFailure(email, Date.now());
-    if (++pending.attempts >= MAX_ATTEMPTS) pendingCodes.delete(email);
+    if (++pending.attempts >= MAX_ATTEMPTS) deleteSignInCode(email);
+    else putSignInCode(email, pending);
     return null;
   }
-  pendingCodes.delete(email);
+  deleteSignInCode(email);
 
   const displayName =
     typeof req.displayName === "string" && req.displayName.trim() !== ""

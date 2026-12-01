@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "description": "Minimal Fretflow API — subscription stub + Stripe webhook (Phase 5 scaffold)",
+  "engines": {
+    "node": ">=22.13"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",

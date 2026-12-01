@@ -63,7 +63,7 @@ npm run dev
 - accepts the signed-in account identity plus the first-wave remote profile fields
 - accepts the same first-wave remote profile fields
 - validates the payload shape
-- stores the payload in the signed-in account record under `server/.data/accounts.json`
+- stores the payload in the signed-in account record (see Storage below)
 - returns the normalized saved payload marked as `backend_persisted`
 
 `GET /api/v1/library-state` and `PUT /api/v1/library-state` are the first account-backed library sync scaffold:
@@ -83,4 +83,11 @@ Use `MOCK_VALID_UNTIL_DAYS=14` to preview trial ends, renewals, or cancellation 
 Set `MOCK_PREMIUM_PLAYABLE=true` to let the remote catalog advertise playable premium rows for entitlement testing.
 Set the `STRIPE_PRICE_*`, `STRIPE_CHECKOUT_*`, and `STRIPE_BILLING_PORTAL_RETURN_URL` env vars to enable real Stripe Checkout and Billing Portal launches from the desktop Account page.
 
-The server now persists signed-in dev accounts and their linked Stripe customer ids in `server/.data/accounts.json` so billing identity survives local server restarts.
+## Storage
+
+Accounts, sessions, pending sign-in codes and sign-in failure counters live in a SQLite database at `server/.data/fretflow.db` (or `$FRETFLOW_DATA_DIR/fretflow.db`), using Node's built-in `node:sqlite` — hence Node >= 22.13. Node prints an `ExperimentalWarning` for it on startup; that is expected.
+
+- The schema is versioned with `PRAGMA user_version`; migrations run automatically when the server starts.
+- Upgrading from the old JSON store: on first start, if the database has no accounts and `accounts.json` exists in the data dir, all valid accounts and unexpired sessions are imported in one transaction and the file is renamed to `accounts.json.migrated-<unix ms>`. If the file can't be read or imported, the server refuses to start and leaves the file untouched — fix it or move it aside, then restart.
+- Backups: with the server stopped, copy `fretflow.db` together with `fretflow.db-wal` if present (it holds recent writes), or take a live copy with `sqlite3 server/.data/fretflow.db ".backup backup.db"`.
+- One server process per database file.
