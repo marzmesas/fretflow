@@ -89,4 +89,15 @@ describe("catalog entitlement overlay", () => {
       isPremiumLocked: false,
     });
   });
+
+  it("unlocks a premium track for an owner of one of its packs, not for other packs or 'pro' alone", () => {
+    const track = makeTrack({ tier: "premium", premiumAccessIds: ["pro", "blues_pack"] });
+    expect(getCatalogTrackAccess(track, makeSubscription({ ownedOfferIds: ["blues_pack"] })).state).toBe("available");
+    expect(getCatalogTrackAccess(track, makeSubscription({ ownedOfferIds: ["fingerstyle_pack"] })).state).toBe(
+      "premium_locked",
+    );
+    // "pro" in ownedOfferIds is not a pack purchase; Pro comes only from the subscription's entitled flag.
+    expect(getCatalogTrackAccess(track, makeSubscription({ ownedOfferIds: ["pro"] })).state).toBe("premium_locked");
+    expect(getCatalogTrackAccess(track, makeSubscription({ entitled: true })).state).toBe("available");
+  });
 });

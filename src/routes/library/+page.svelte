@@ -397,6 +397,9 @@
     if (catalogSourceMode === "remote_api" && onlinePremiumPlayable && subscription?.entitled) {
       return `${lifecycle.badgeLabel}: the online catalog is active and entitled premium rows can open in Practice.`;
     }
+    if (catalogSourceMode === "remote_api" && onlinePremiumPlayable && (subscription?.ownedOfferIds.length ?? 0) > 0) {
+      return `${lifecycle.badgeLabel}: tracks in your packs can open in Practice; Pro unlocks the rest.`;
+    }
     if (catalogSourceMode === "remote_api" && onlinePremiumPlayable) {
       return `${lifecycle.badgeLabel}: the online catalog is serving playable premium rows, but this device still needs an active entitlement.`;
     }
@@ -1025,7 +1028,7 @@
                     View access
                   </button>
                 {:else if isLocked(row.track)}
-                  <span class="locked-label" title="Subscription / purchase flow not wired yet">Locked</span>
+                  <span class="locked-label" title="Requires Pro or a pack that includes this track">Locked</span>
                 {:else if canOpenInPractice(row.track)}
                   <button type="button" class="btn btn-primary" onclick={() => openInPractice(row.track)}>
                     Resume
@@ -1109,7 +1112,7 @@
                     View access
                   </button>
                 {:else if isLocked(row.track)}
-                  <span class="locked-label" title="Subscription / purchase flow not wired yet">Locked</span>
+                  <span class="locked-label" title="Requires Pro or a pack that includes this track">Locked</span>
                 {:else if canOpenInPractice(row.track)}
                   <button type="button" class="btn btn-primary" onclick={() => openInPractice(row.track)}>
                     Practice
@@ -1184,7 +1187,7 @@
                     View access
                   </button>
                 {:else if isLocked(row.track)}
-                  <span class="locked-label" title="Subscription / purchase flow not wired yet">Locked</span>
+                  <span class="locked-label" title="Requires Pro or a pack that includes this track">Locked</span>
                 {:else if canOpenInPractice(row.track)}
                   <button type="button" class="btn btn-primary" onclick={() => openInPractice(row.track)}>
                     Practice
@@ -1359,7 +1362,7 @@
                 View access
               </button>
             {:else if isLocked(t)}
-              <span class="locked-label" title="Subscription / purchase flow not wired yet">
+              <span class="locked-label" title="Requires Pro or a pack that includes this track">
                 <svg
                   class="lock-icon"
                   viewBox="0 0 16 16"

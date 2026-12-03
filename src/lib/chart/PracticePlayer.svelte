@@ -693,6 +693,7 @@
       id ?? "",
       activeCatalogSnapshot.sourceMode,
       activeCatalogSubscription?.entitled ? "entitled" : "locked",
+      (activeCatalogSubscription?.ownedOfferIds ?? []).join(","),
     ].join(":");
 
     const pendingRaw = consumePendingPracticeChartJson();

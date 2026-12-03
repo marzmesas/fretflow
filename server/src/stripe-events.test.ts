@@ -67,11 +67,11 @@ function subEvent(
   } as unknown as Stripe.Event;
 }
 
-function checkoutEvent(session: Record<string, unknown>): Stripe.Event {
+function checkoutEvent(session: Record<string, unknown>, type = "checkout.session.completed"): Stripe.Event {
   return {
     id: nextId("evt"),
     object: "event",
-    type: "checkout.session.completed",
+    type,
     created: 1_700_000_000,
     data: {
       object: {
@@ -165,6 +165,27 @@ describe("applyStripeEvent", () => {
     applyStripeEvent(checkoutEvent({ customer: b.customerId, mode: "subscription", metadata: { offerId: "blues_pack" } }));
     applyStripeEvent(checkoutEvent({ customer: b.customerId, metadata: { offerId: "pro" } }));
     expect(store.listOwnedOfferIds(b.accountId)).toEqual(["fingerstyle_pack"]);
+  });
+
+  it("records a delayed payment once async_payment_succeeded arrives", async () => {
+    const a = await signIn();
+    const session = { id: nextId("cs"), customer: a.customerId, metadata: { offerId: "blues_pack" } };
+    applyStripeEvent(checkoutEvent({ ...session, payment_status: "unpaid" }));
+    expect(store.listOwnedOfferIds(a.accountId)).toEqual([]);
+    applyStripeEvent(checkoutEvent(session, "checkout.session.async_payment_succeeded"));
+    applyStripeEvent(checkoutEvent(session, "checkout.session.async_payment_succeeded")); // redelivery under a new event id
+    expect(store.listOwnedOfferIds(a.accountId)).toEqual(["blues_pack"]);
+  });
+
+  it("refuses a second checkout for a pack the account already owns", async () => {
+    const { createCheckoutSessionPayload } = await import("./billing.js");
+    const a = await signIn();
+    applyStripeEvent(checkoutEvent({ customer: a.customerId, metadata: { offerId: "blues_pack" } }));
+    const res = await createCheckoutSessionPayload(
+      { schemaVersion: 1, offerId: "blues_pack", accountId: a.accountId, email: store.getStoredAccount(a.accountId)!.email },
+      new Stripe("sk_test_dummy"),
+    );
+    expect(res).toMatchObject({ status: "blocked", reason: "already_owned" });
   });
 
   it("acknowledges an unknown customer without writing anything", () => {

@@ -12,7 +12,8 @@ export type BillingBlockedReason =
   | "missing_price_id"
   | "missing_checkout_urls"
   | "missing_portal_return_url"
-  | "session_missing_url";
+  | "session_missing_url"
+  | "already_owned";
 
 export type BillingLaunchReady = {
   schemaVersion: 1;
@@ -77,7 +78,8 @@ function isBillingBlockedReason(value: unknown): value is BillingBlockedReason {
     value === "missing_price_id" ||
     value === "missing_checkout_urls" ||
     value === "missing_portal_return_url" ||
-    value === "session_missing_url"
+    value === "session_missing_url" ||
+    value === "already_owned"
   );
 }
 

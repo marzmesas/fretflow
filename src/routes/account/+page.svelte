@@ -1174,6 +1174,7 @@
             </div>
             <div class="pack-grid">
               {#each CONTENT_PACK_OFFERS as pack (pack.id)}
+                {@const owned = subscription?.ownedOfferIds.includes(pack.id) ?? false}
                 <div class="plan-card plan-card--pack">
                   <div class="plan-card__header">
                     <div>
@@ -1191,9 +1192,9 @@
                     type="button"
                     class="btn"
                     onclick={() => void previewPackIntent(pack.id)}
-                    disabled={activeBillingOfferId === pack.id}
+                    disabled={owned || activeBillingOfferId === pack.id}
                   >
-                    {activeBillingOfferId === pack.id ? "Opening…" : "Start checkout"}
+                    {owned ? "Owned" : activeBillingOfferId === pack.id ? "Opening…" : "Start checkout"}
                   </button>
                 </div>
               {/each}

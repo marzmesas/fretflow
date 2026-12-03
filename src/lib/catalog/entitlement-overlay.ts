@@ -16,12 +16,21 @@ function hasPlayableChart(track: CatalogTrackStub): boolean {
   return false;
 }
 
+/** Pro unlocks every premium track; a bought pack unlocks the tracks that list it in premiumAccessIds. */
+export function hasPremiumAccess(
+  track: Pick<CatalogTrackStub, "premiumAccessIds">,
+  subscription: SubscriptionState | null,
+): boolean {
+  if (subscription?.entitled) return true;
+  const owned = subscription?.ownedOfferIds ?? [];
+  return (track.premiumAccessIds ?? []).some((id) => id !== "pro" && owned.includes(id));
+}
+
 export function getCatalogTrackAccess(
   track: CatalogTrackStub,
   subscription: SubscriptionState | null,
 ): CatalogTrackAccess {
-  const entitled = subscription?.entitled ?? false;
-  if (track.tier === "premium" && !entitled) {
+  if (track.tier === "premium" && !hasPremiumAccess(track, subscription)) {
     return {
       state: "premium_locked",
       canPractice: false,

@@ -2,6 +2,7 @@ import Stripe from "stripe";
 import {
   assignStripeCustomerId,
   getStoredAccount,
+  listOwnedOfferIds,
   type StoredAccountRecord,
 } from "./account-store.js";
 
@@ -14,7 +15,8 @@ type BillingBlockedReason =
   | "missing_price_id"
   | "missing_checkout_urls"
   | "missing_portal_return_url"
-  | "session_missing_url";
+  | "session_missing_url"
+  | "already_owned";
 
 type CheckoutSessionRequest = {
   schemaVersion?: number;
@@ -238,6 +240,16 @@ export async function createCheckoutSessionPayload(
       "missing_account",
       "Checkout requires a signed-in account.",
       "Sign in with your email account before starting checkout so billing can be linked to the right player.",
+      offer.offerId,
+      offer.billingMode,
+    );
+  }
+  if (isOneTimeOfferId(offer.offerId) && listOwnedOfferIds(account.accountId).includes(offer.offerId)) {
+    return blockedResponse(
+      "checkout",
+      "already_owned",
+      "You already own this pack.",
+      "This one-time pack is already linked to your account, so there is nothing to buy again.",
       offer.offerId,
       offer.billingMode,
     );
