@@ -7,8 +7,9 @@ on:
     branches: [main]
 
 jobs:
-  macos:
-    runs-on: macos-latest
+  # Everything that doesn't need macOS: runs on Linux, where runners are plentiful.
+  web:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -16,10 +17,9 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+          cache-dependency-path: |
+            package-lock.json
+            server/package-lock.json
 
       - name: npm ci
         run: npm ci
@@ -34,14 +34,6 @@ jobs:
       - name: MIDI import golden outputs
         run: npm run assert-midi-golden
 
-      - name: Format (Rust)
-        run: cargo fmt --all -- --check
-        working-directory: src-tauri
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-        working-directory: src-tauri
-
       - name: svelte-check
         run: npm run check
 
@@ -50,6 +42,24 @@ jobs:
 
       - name: Frontend build
         run: npm run build
+
+  # The Tauri app links CoreAudio/CoreMIDI, so Rust stays on macOS.
+  rust:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format (Rust)
+        run: cargo fmt --all -- --check
+        working-directory: src-tauri
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
 
       - name: Tauri / Rust build
         run: cargo build
