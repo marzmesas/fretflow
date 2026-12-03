@@ -128,9 +128,23 @@ function inTransaction<T>(conn: DatabaseSync, fn: () => T): T {
   }
 }
 
+function backupDir(): string {
+  return path.resolve(process.env.FRETFLOW_BACKUP_DIR || path.join(dataDir(), "backups"));
+}
+
+/** Consistent snapshot of the live DB (safe while serving: VACUUM INTO reads one transaction). */
+function snapshotTo(conn: DatabaseSync, file: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  conn.prepare("VACUUM INTO ?").run(file);
+}
+
+const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
+
 function migrate(conn: DatabaseSync): void {
   const version = Number((conn.prepare("PRAGMA user_version").get() as { user_version: number }).user_version);
   if (version >= MIGRATIONS.length) return;
+  // Keep a copy of real data before changing its schema (never pruned; migrations are rare).
+  if (version > 0) snapshotTo(conn, path.join(backupDir(), `pre-migration-v${version}-${stamp()}.db`));
   inTransaction(conn, () => {
     for (const sql of MIGRATIONS.slice(version)) conn.exec(sql);
     conn.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
@@ -214,6 +228,39 @@ export function openAccountStore(): DatabaseSync {
   }
   db = conn;
   return db;
+}
+
+/**
+ * Writes a timestamped snapshot to FRETFLOW_BACKUP_DIR (default <data dir>/backups) and keeps the newest
+ * `keep` scheduled snapshots. Returns the new file's path.
+ * ponytail: synchronous, blocks requests for the copy's duration; fine at this DB size, move to
+ * Litestream or a worker if the DB grows past a few hundred MB.
+ */
+export function backupDatabase(keep = Number(process.env.FRETFLOW_BACKUP_KEEP) || 28): string {
+  const dir = backupDir();
+  const file = path.join(dir, `fretflow-${stamp()}.db`);
+  snapshotTo(openAccountStore(), file);
+  const scheduled = fs
+    .readdirSync(dir)
+    .filter((f) => /^fretflow-.*\.db$/.test(f))
+    .sort();
+  for (const old of scheduled.slice(0, Math.max(0, scheduled.length - keep))) fs.rmSync(path.join(dir, old));
+  return file;
+}
+
+/** Backs up on start and every FRETFLOW_BACKUP_INTERVAL_HOURS (default 6; 0 disables). */
+export function startBackupSchedule(onError: (e: unknown) => void): void {
+  const hours = Number(process.env.FRETFLOW_BACKUP_INTERVAL_HOURS ?? 6);
+  if (!(hours > 0)) return;
+  const run = () => {
+    try {
+      console.info("[fretflow-server] backup written:", backupDatabase());
+    } catch (e) {
+      onError(e);
+    }
+  };
+  run();
+  setInterval(run, hours * 3_600_000).unref();
 }
 
 type AccountRow = {

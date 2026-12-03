@@ -165,4 +165,37 @@ describe("account store (SQLite)", () => {
     expect(fs.readFileSync(path.join(dir, "accounts.json"), "utf8")).toBe(contents);
     expect(fs.readdirSync(dir).some((f) => f.includes("migrated"))).toBe(false);
   });
+
+  it("backs up to readable snapshots and keeps only the newest N", async () => {
+    const { dir, store } = await freshStore();
+    store.recordSignedInAccount({
+      accountId: "acct_b",
+      email: "b@example.com",
+      displayName: null,
+      entitlements: [],
+      signedInAtUnixMs: 1,
+    });
+    let last = "";
+    for (let i = 0; i < 3; i++) {
+      last = store.backupDatabase(2);
+      await new Promise((r) => setTimeout(r, 5)); // distinct ms timestamps
+    }
+    expect(fs.readdirSync(path.join(dir, "backups")).filter((f) => f.startsWith("fretflow-"))).toHaveLength(2);
+    const { DatabaseSync } = await import("node:sqlite");
+    const copy = new DatabaseSync(last, { readOnly: true });
+    expect(copy.prepare("SELECT email FROM accounts").all()).toEqual([{ email: "b@example.com" }]);
+    copy.close();
+  });
+
+  it("snapshots an existing DB before migrating its schema", async () => {
+    const { dir } = await freshStore();
+    const { DatabaseSync } = await import("node:sqlite");
+    const old = new DatabaseSync(path.join(dir, "fretflow.db"));
+    old.exec("CREATE TABLE accounts (account_id TEXT PRIMARY KEY); PRAGMA user_version = 1;");
+    old.close();
+    vi.resetModules();
+    const store = await import("./account-store.js");
+    expect(() => store.openAccountStore()).toThrow(); // migration 2 needs the full v1 schema
+    expect(fs.readdirSync(path.join(dir, "backups")).some((f) => f.startsWith("pre-migration-v1-"))).toBe(true);
+  });
 });
