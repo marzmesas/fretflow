@@ -22,10 +22,10 @@ Use **snake_case** Rust symbols; Tauri exposes them with the same names to the f
 | `list_midi_input_ports` | — | `{ id, name }[]` | `id` is an opaque backend identifier (persist, don’t parse) |
 | `start_midi_input_listen` | `{ portId }` | `()` | Opens selected MIDI input; voice messages → `input:event` (see below) |
 | `stop_midi_input_listen` | — | `()` | Closes the active MIDI input connection |
-| `get_session` | — | `AppSession` | Reads `session.json` in app config dir |
+| `get_session` | — | `AppSession` | Reads `session.json` in app config dir; the session token lives in the OS keychain |
 | `remote_sign_in` | `{ payload: { apiBaseUrl: string, email: string, displayName?: string \| null } }` | `AppSession` | Calls `POST {apiBaseUrl}/api/v1/auth/sign-in` and persists the returned non-dev session |
 | `dev_sign_in` | `{ payload: { displayName?: string \| null } }` | `AppSession` | Preview-only local session stub for diagnostics / fallback |
-| `sign_out` | — | `AppSession` | Removes `session.json` |
+| `sign_out` | — | `AppSession` | Revokes the token on the server, removes it from the keychain and deletes `session.json` |
 
 **`AudioPreferences`:** `preferredInputDeviceId`, `preferredInputDeviceLabel?` (cpal device name for hotplug remapping), `latencyOffsetMs`, `preferredMidiInputPortId`, `preferredMidiInputPortName?` (MIDI port name for remapping when opaque ids change), `backingDroneEnabled?`, `backingDroneMuted?` (Practice reference drone), `inputStreamSampleRateHz?` (`null` = device default), `inputStreamBufferFrames?` (`null` = cpal default buffer). Label/name fields omit or `null` when unset; older prefs files deserialize with missing keys.
 

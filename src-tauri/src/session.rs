@@ -9,6 +9,8 @@ use tauri::Manager;
 
 const SESSION_FILE: &str = "session.json";
 const HTTP_TIMEOUT_SECS: u64 = 10;
+const KEYCHAIN_SERVICE: &str = "com.fretflow.desktop";
+const KEYCHAIN_USER: &str = "session-token";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +29,8 @@ struct StoredSession {
     signed_in_at_unix_ms: Option<u64>,
     #[serde(default)]
     entitlements: Vec<String>,
-    #[serde(default)]
+    /// Lives in the OS keychain; only read from JSON to migrate older plaintext files.
+    #[serde(default, skip_serializing)]
     session_token: Option<String>,
     #[serde(default)]
     api_base_url: Option<String>,
@@ -121,20 +124,54 @@ fn session_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|e| e.to_string())
 }
 
+fn keychain() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).map_err(|e| e.to_string())
+}
+
 fn load_stored(app: &AppHandle) -> Result<StoredSession, String> {
     let path = session_path(app)?;
     if !path.exists() {
         return Ok(StoredSession::default());
     }
     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| e.to_string())
+    let mut s: StoredSession = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if s.session_token.is_some() {
+        // Older builds wrote the token in plaintext: move it to the keychain and rewrite the file.
+        if let Err(e) = save_stored(app, &s) {
+            eprintln!("fretflow: could not move session token to keychain: {e}");
+        }
+    } else if s.kind.as_deref().is_some_and(|k| k != "dev") {
+        s.session_token = match keychain()?.get_password() {
+            Ok(t) => Some(t),
+            Err(keyring::Error::NoEntry) => None,
+            Err(e) => {
+                eprintln!("fretflow: keychain read failed: {e}");
+                None
+            }
+        };
+    }
+    Ok(s)
+}
+
+fn clear_keychain_token() -> Result<(), String> {
+    match keychain()?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn save_stored(app: &AppHandle, s: &StoredSession) -> Result<(), String> {
+    match &s.session_token {
+        Some(t) => keychain()?
+            .set_password(t)
+            .map_err(|e| format!("Could not save the session to the system keychain: {e}"))?,
+        None => clear_keychain_token()?,
+    }
     let path = session_path(app)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    // session_token is skip_serializing, so the file never holds it.
     let raw = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     fs::write(&path, raw).map_err(|e| e.to_string())
 }
@@ -386,6 +423,9 @@ pub fn sign_out(app: AppHandle) -> Result<AppSession, String> {
             }
         }
     }
+    if let Err(e) = clear_keychain_token() {
+        eprintln!("fretflow: keychain delete failed: {e}");
+    }
     let path = session_path(&app)?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
@@ -416,6 +456,20 @@ mod tests {
         let back: StoredSession = serde_json::from_value(v).unwrap();
         assert_eq!(back.kind, Some("dev".into()));
         assert_eq!(back.display_name, Some("Test".into()));
+    }
+
+    #[test]
+    fn token_is_never_written_to_json_but_legacy_files_still_load() {
+        let s = StoredSession {
+            kind: Some("email".into()),
+            session_token: Some("sess_secret".into()),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&s).unwrap();
+        assert!(!raw.contains("sess_secret") && !raw.contains("sessionToken"));
+        let legacy: StoredSession =
+            serde_json::from_str(r#"{"kind":"email","sessionToken":"sess_old"}"#).unwrap();
+        assert_eq!(legacy.session_token.as_deref(), Some("sess_old"));
     }
 
     #[test]
