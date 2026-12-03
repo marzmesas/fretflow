@@ -13,6 +13,19 @@ use commands::{
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // DSN is baked in at build time; without one Sentry stays off. Guard must live for the whole app run.
+    let _sentry = option_env!("SENTRY_DSN")
+        .filter(|d| !d.is_empty())
+        .map(|dsn| {
+            sentry::init((
+                dsn,
+                sentry::ClientOptions {
+                    release: sentry::release_name!(),
+                    send_default_pii: false,
+                    ..Default::default()
+                },
+            ))
+        });
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![

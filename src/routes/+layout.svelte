@@ -18,6 +18,10 @@
   import { isTauri } from "$lib/tauri-env";
   import { getAuthToken, refreshAuthToken } from "$lib/account/auth-token";
 
+  import { initSentry } from "$lib/telemetry/sentry";
+
+  initSentry();
+
   let { children } = $props();
 
   const nav = [

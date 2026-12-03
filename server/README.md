@@ -112,7 +112,9 @@ Accounts, sessions, pending sign-in codes, sign-in failure counters, subscriptio
 
 - The schema is versioned with `PRAGMA user_version`; migrations run automatically when the server starts.
 - Upgrading from the old JSON store: on first start, if the database has no accounts and `accounts.json` exists in the data dir, all valid accounts and unexpired sessions are imported in one transaction and the file is renamed to `accounts.json.migrated-<unix ms>`. If the file can't be read or imported, the server refuses to start and leaves the file untouched — fix it or move it aside, then restart.
-- Backups: with the server stopped, copy `fretflow.db` together with `fretflow.db-wal` if present (it holds recent writes), or take a live copy with `sqlite3 server/.data/fretflow.db ".backup backup.db"`.
+- Backups: the server writes a consistent snapshot (`VACUUM INTO`) on start and every `FRETFLOW_BACKUP_INTERVAL_HOURS` (default 6; `0` turns it off) to `FRETFLOW_BACKUP_DIR` (default `<data dir>/backups`), keeping the newest `FRETFLOW_BACKUP_KEEP` (default 28, about a week). Before any schema migration it also writes `pre-migration-v<N>-<time>.db`, which is never pruned. Failures are logged and sent to Sentry.
+- **Off-host copies are the operator's job:** snapshots on the same disk protect against bad migrations and corruption, not disk loss. Mount the backup dir on separate storage, sync it to object storage (e.g. `rclone`/`aws s3 sync` on a cron), or run Litestream for continuous replication.
+- Restore: stop the server, replace `fretflow.db` with a snapshot, delete `fretflow.db-wal` and `fretflow.db-shm`, start.
 - One server process per database file.
 
 ## Hosting
@@ -123,3 +125,4 @@ Accounts, sessions, pending sign-in codes, sign-in failure counters, subscriptio
 - Every response carries `X-Content-Type-Options`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a locked-down CSP; `X-Powered-By` is off.
 - Rate limits (per client IP, fixed one-minute window, in-memory, so per process): `POST /api/v1/auth/start` 10, `POST /api/v1/auth/verify` 30, all other `/api/v1/*` 300. Over the limit: 429 `{ "error": "rate_limited", "retryAfterSec": n }` plus `Retry-After`. `/health` and the Stripe webhook are not limited. Running more than one process needs a shared store.
 - Errors are JSON: `invalid_json` (400), `payload_too_large` (413), `not_found` (404), `internal_error` (500, details only in server logs), `billing_provider_error` (502, Stripe error logged server-side).
+- Error reporting: set `SENTRY_DSN` to send unhandled 5xx errors and failed billing/webhook handlers to Sentry (optional `SENTRY_RELEASE`; environment comes from `NODE_ENV`). Unset = Sentry is not initialised and nothing is sent. Request headers (`Authorization`, `Cookie`, `stripe-signature`) and bodies are stripped before sending.

@@ -2,11 +2,13 @@
  * Fretflow API: health, auth, account sync, the DB-backed subscription for the desktop app,
  * and the Stripe webhook (applied only when verified with STRIPE_WEBHOOK_SECRET).
  */
+import { sentryEnabled } from "./sentry.js";
+import * as Sentry from "@sentry/node";
 import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { fileURLToPath } from "node:url";
 import Stripe from "stripe";
-import { getStoredSubscription, listOwnedOfferIds, openAccountStore } from "./account-store.js";
+import { getStoredSubscription, listOwnedOfferIds, openAccountStore, startBackupSchedule } from "./account-store.js";
 import { isAnalyticsBatchV1 } from "./analytics.js";
 import { resolveSession, revokeSession, startEmailSignIn, verifyEmailSignIn } from "./auth.js";
 import {
@@ -249,6 +251,7 @@ app.post("/api/v1/billing/checkout-session", express.json({ limit: "32kb" }), re
     return res.json(payload);
   } catch (e) {
     console.error("[fretflow-server] billing checkout failed", e);
+    Sentry.captureException(e);
     return res.status(502).json({ error: "billing_provider_error" });
   }
 });
@@ -259,6 +262,7 @@ app.post("/api/v1/billing/recovery-session", express.json({ limit: "32kb" }), re
     return res.json(payload);
   } catch (e) {
     console.error("[fretflow-server] billing recovery failed", e);
+    Sentry.captureException(e);
     return res.status(502).json({ error: "billing_provider_error" });
   }
 });
@@ -306,17 +310,23 @@ app.post(
     } catch (e) {
       // Nothing was recorded; a 500 makes Stripe redeliver.
       console.error("[fretflow-server] stripe event failed:", event.type, event.id, e);
+      Sentry.captureException(e, { tags: { stripeEventType: event.type }, extra: { stripeEventId: event.id } });
       return res.status(500).json({ error: "Webhook processing failed" });
     }
   },
 );
 
 app.use(notFound);
+if (sentryEnabled) Sentry.setupExpressErrorHandler(app);
 app.use(errorHandler);
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   // Open the store (and run any accounts.json import) before listening, so a failed import stops startup.
   openAccountStore();
+  startBackupSchedule((e) => {
+    console.error("[fretflow-server] backup failed", e);
+    Sentry.captureException(e);
+  });
   app.listen(PORT, () => {
     console.info(`[fretflow-server] listening on http://127.0.0.1:${PORT}`);
   });
