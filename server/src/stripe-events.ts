@@ -112,6 +112,8 @@ export function applyStripeEvent(event: Stripe.Event): ApplyStripeEventResult {
         case "customer.subscription.deleted":
           return applySubscription(event, event.data.object);
         case "checkout.session.completed":
+        // Delayed payment methods (bank debits) complete unpaid, then send this once the money lands.
+        case "checkout.session.async_payment_succeeded":
           return applyCheckoutCompleted(event.data.object);
         default:
           return;

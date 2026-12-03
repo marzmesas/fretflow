@@ -99,6 +99,7 @@ Set the `STRIPE_PRICE_*`, `STRIPE_CHECKOUT_*`, and `STRIPE_BILLING_PORTAL_RETURN
 
 - `customer.subscription.created` / `.updated` / `.deleted` — the account is found by `stripe_customer_id`; `.deleted` stores `canceled`. An event older (`event.created`) than the last one applied for that account is ignored, so out-of-order delivery cannot roll state back; an ending subscription does not overwrite a different subscription that is still live.
 - `checkout.session.completed` with `mode=payment` and `payment_status=paid` — records the purchase of `metadata.offerId` (must be a one-time offer). The account is found by the session's customer, falling back to `metadata.accountId`.
+- `checkout.session.async_payment_succeeded` — same handling, for delayed payment methods (bank debits) whose `completed` event arrives unpaid. Enable this event on the webhook endpoint in the Stripe dashboard.
 - Any other event is recorded and acknowledged.
 
 Idempotency: each event id is recorded in `stripe_events` in the same transaction as its effects, so a redelivered event is applied once. If processing fails the transaction rolls back and the route returns 500, so Stripe retries. An event for a customer with no matching account is logged as a warning and acknowledged (200) without recording it; it can be resent from the Stripe dashboard once the account exists.
